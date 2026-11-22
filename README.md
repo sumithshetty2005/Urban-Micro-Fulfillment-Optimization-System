@@ -2,7 +2,7 @@
 
 An enterprise-grade Operations Research and Econometric Optimization platform uniting log-log price elasticity modeling with Capacitated Vehicle Routing Problem (CVRP) metaheuristics. Designed for urban micro-fulfillment centers (MFCs) to jointly maximize retail gross profit margins and eliminate last-mile delivery transit waste under strict vehicle payload and service-level agreement (SLA) constraints.
 
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-46E3B7?style=for-the-badge&logo=render&logoColor=black)](https://urban-micro-fulfillment-optimization.onrender.com)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Vercel-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://urban-micro-fulfillment-optimizatio.vercel.app/)
 [![API Docs](https://img.shields.io/badge/API%20Docs-FastAPI%20Swagger-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://urban-micro-fulfillment-optimization.onrender.com/docs)
 [![Tech Stack](https://img.shields.io/badge/Stack-Python%20%7C%20Statsmodels%20%7C%20OR--Tools%20%7C%20React-111827?style=for-the-badge&logo=python&logoColor=white)](https://github.com/sumithshetty2005/Urban-Micro-Fulfillment-Optimization-System)
 
