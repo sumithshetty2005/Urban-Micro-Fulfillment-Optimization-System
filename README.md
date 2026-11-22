@@ -172,7 +172,7 @@ sequenceDiagram
 
 To capture constant price elasticity across varying pricing regimes, demand is estimated using a Log-Log Ordinary Least Squares (OLS) specification:
 
-$$\ln(\text{Quantity\_Sold}_i + 1) = \beta_0 + \beta_1 \ln(\text{Price}_i) + \beta_2 \ln(\text{Competitor\_Price}_i) + \beta_3 \text{Promotion}_i + \sum_{k} \gamma_k X_{ki} + \epsilon_i$$
+$$\ln(\text{Quantity Sold}_i + 1) = \beta_0 + \beta_1 \ln(\text{Price}_i) + \beta_2 \ln(\text{Competitor Price}_i) + \beta_3 \text{Promotion}_i + \sum_{k} \gamma_k X_{ki} + \epsilon_i$$
 
 Where:
 * $\beta_1 = \frac{\partial \ln(Q)}{\partial \ln(P)}$ represents the **own-price elasticity coefficient** ($\beta_1 < 0$).
@@ -212,7 +212,7 @@ $$\sum_{j \in C} x_{0jv} = y_v \quad \forall v \in V \quad \text{(Active vehicle
 
 $$\sum_{i \in N, i \neq p} x_{ipv} - \sum_{j \in N, j \neq p} x_{pjv} = 0 \quad \forall p \in C, \, \forall v \in V \quad \text{(Flow conservation at each customer node)}$$
 
-$$\sum_{i \in C} q_i \sum_{j \in N, j \neq i} x_{ijv} \le Q_v y_v \quad \forall v \in V \quad \text{(Payload ceiling: } Q_v = 15.0\text{ kg per vehicle)}$$
+$$\sum_{i \in C} q_i \sum_{j \in N, j \neq i} x_{ijv} \le Q_v y_v \quad \forall v \in V \quad \text{(Payload limit: 15.0 kg per vehicle)}$$
 
 $$x_{ijv} \in \{0, 1\}, \quad y_v \in \{0, 1\} \quad \forall i, j \in N, \, \forall v \in V$$
 
