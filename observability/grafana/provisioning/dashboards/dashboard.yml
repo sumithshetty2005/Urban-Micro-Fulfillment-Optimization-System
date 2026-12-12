@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: Urban MFC
+    orgId: 1
+    folder: Urban MFC
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /etc/grafana/provisioning/dashboards

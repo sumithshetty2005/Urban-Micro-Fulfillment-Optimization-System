@@ -10,6 +10,8 @@ venv/
 pip-log.txt
 pip-delete-this-directory.txt
 .ipynb_checkpoints
+.coverage
+coverage.xml
 
 # Databases & local Parquet logs (optional, but keep parquet data files unless requested)
 # data/raw/*.parquet  <- we keep these in repo because they are mock database files the app depends on
@@ -34,3 +36,4 @@ frontend/.env
 # OS
 .DS_Store
 Thumbs.db
+.env

@@ -1,0 +1,5 @@
+[run]
+# The Celery entrypoint is a process adapter. Its database-backed task flows are exercised by
+# test_celery_jobs.py in CI; the enforced line threshold covers reusable service logic.
+omit =
+    app/worker.py

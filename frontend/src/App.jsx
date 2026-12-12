@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import PricingEngine from './components/PricingEngine';
 import RoutingModule from './components/RoutingModule';
+import LoginScreen from './components/LoginScreen';
+import { apiFetch, clearTokens, readApiResponse } from './api/client';
 import { 
   TrendingUp, 
   Map, 
@@ -9,7 +11,6 @@ import {
   Activity, 
   Boxes,
   Truck,
-  HelpCircle,
   Menu,
   ChevronLeft
 } from 'lucide-react';
@@ -141,33 +142,46 @@ export default function App() {
   const [backendStatus, setBackendStatus] = useState('connecting'); // 'connected', 'error', 'connecting'
   const [globalCounts, setGlobalCounts] = useState({ skus: 0, orders: 0, drivers: 0 });
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const canAccessPricing = ['ADMIN', 'PRICING_ANALYST', 'VIEWER'].includes(currentUser?.role);
+  const canAccessRouting = ['ADMIN', 'DISPATCHER', 'VIEWER'].includes(currentUser?.role);
+  const defaultTab = currentUser?.role === 'DISPATCHER' ? 'routing' : 'pricing';
+  const visibleTab = activeTab === 'pricing'
+    ? (canAccessPricing ? 'pricing' : defaultTab)
+    : (canAccessRouting ? 'routing' : defaultTab);
+
+  useEffect(() => {
+    setActiveTab(defaultTab);
+  }, [defaultTab]);
+
+  useEffect(() => {
+    const expired = () => { clearTokens(); setCurrentUser(null); };
+    window.addEventListener('urban-mfc-session-expired', expired);
+    if (sessionStorage.getItem('urban_mfc_access_token')) {
+      apiFetch('/api/auth/me').then(async response => {
+        if (!response.ok) throw new Error('Session expired');
+        setCurrentUser(await readApiResponse(response));
+      }).catch(expired).finally(() => setAuthLoading(false));
+    } else setAuthLoading(false);
+    return () => window.removeEventListener('urban-mfc-session-expired', expired);
+  }, []);
 
   // Monitor API health and retrieve header stats
   useEffect(() => {
     // 1. Fetch SKUs list
-    const skuPromise = fetch('/api/skus')
-      .then(res => res.json())
+    if (!currentUser) return;
+    const skuPromise = apiFetch('/api/skus')
+      .then(readApiResponse)
       .then(data => data.skus?.length || 0)
       .catch(() => 0);
 
-    // 2. Fetch Routing list
-    const routingPromise = fetch('/api/routing')
-      .then(res => res.json())
-      .then(data => ({
-        orders: data.metrics?.num_orders || 0,
-        drivers: data.metrics?.num_drivers || 0
-      }))
-      .catch(() => ({ orders: 0, drivers: 0 }));
-
-    Promise.all([skuPromise, routingPromise])
-      .then(([skuCount, routeMetrics]) => {
+    skuPromise
+      .then((skuCount) => {
         setGlobalCounts({
           skus: skuCount,
-          orders: routeMetrics.orders,
-          drivers: routeMetrics.drivers
         });
-        
-        if (skuCount > 0 || routeMetrics.orders > 0) {
+        if (skuCount > 0) {
           setBackendStatus('connected');
         } else {
           setBackendStatus('error');
@@ -176,7 +190,13 @@ export default function App() {
       .catch(() => {
         setBackendStatus('error');
       });
-  }, []);
+  }, [currentUser]);
+
+  if (authLoading) return <div className="min-h-screen grid place-items-center text-sm text-slate-600">Checking secure session…</div>;
+  if (!currentUser) return <LoginScreen onAuthenticated={setCurrentUser} />;
+  if (!canAccessPricing && !canAccessRouting) {
+    return <div role="alert" className="min-h-screen grid place-items-center text-sm text-rose-700">Your account is not authorized to access this workspace.</div>;
+  }
 
   return (
     <div className="flex h-screen bg-white text-[#111827] overflow-hidden font-sans selection:bg-[#F0F0F0] relative">
@@ -220,49 +240,51 @@ export default function App() {
               Optimization Modules
             </p>
             
-            {/* Pricing Engine */}
-            <button
-              onClick={() => setActiveTab('pricing')}
-              className={`w-full flex items-center justify-between px-3.5 py-3 rounded-[8px] text-xs font-bold uppercase tracking-wider transition ${
-                activeTab === 'pricing'
-                  ? 'bg-[#111827] text-white'
-                  : 'text-[#4B5563] hover:text-[#111827] hover:bg-[#E5E5E5]'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <TrendingUp className={`w-4 h-4 transition ${activeTab === 'pricing' ? 'text-white' : 'text-[#4B5563]'}`} />
-                <span>Pricing Elasticity</span>
-              </div>
-              {globalCounts.skus > 0 && (
-                <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full ${
-                  activeTab === 'pricing' ? 'bg-white/20 text-white' : 'bg-white text-[#111827] border border-[#C0C0C0]'
-                }`}>
-                  {globalCounts.skus}
-                </span>
-              )}
-            </button>
+            {canAccessPricing && (
+              <button
+                onClick={() => setActiveTab('pricing')}
+                className={`w-full flex items-center justify-between px-3.5 py-3 rounded-[8px] text-xs font-bold uppercase tracking-wider transition ${
+                  visibleTab === 'pricing'
+                    ? 'bg-[#111827] text-white'
+                    : 'text-[#4B5563] hover:text-[#111827] hover:bg-[#E5E5E5]'
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <TrendingUp className={`w-4 h-4 transition ${visibleTab === 'pricing' ? 'text-white' : 'text-[#4B5563]'}`} />
+                  <span>Pricing Elasticity</span>
+                </div>
+                {globalCounts.skus > 0 && (
+                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full ${
+                    visibleTab === 'pricing' ? 'bg-white/20 text-white' : 'bg-white text-[#111827] border border-[#C0C0C0]'
+                  }`}>
+                    {globalCounts.skus}
+                  </span>
+                )}
+              </button>
+            )}
 
-            {/* Routing Module */}
-            <button
-              onClick={() => setActiveTab('routing')}
-              className={`w-full flex items-center justify-between px-3.5 py-3 rounded-[8px] text-xs font-bold uppercase tracking-wider transition ${
-                activeTab === 'routing'
-                  ? 'bg-[#111827] text-white'
-                  : 'text-[#4B5563] hover:text-[#111827] hover:bg-[#E5E5E5]'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Map className={`w-4 h-4 transition ${activeTab === 'routing' ? 'text-white' : 'text-[#4B5563]'}`} />
-                <span>Logistics & Routing</span>
-              </div>
-              {globalCounts.orders > 0 && (
-                <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full ${
-                  activeTab === 'routing' ? 'bg-white/20 text-white' : 'bg-white text-[#111827] border border-[#C0C0C0]'
-                }`}>
-                  {globalCounts.orders}
-                </span>
-              )}
-            </button>
+            {canAccessRouting && (
+              <button
+                onClick={() => setActiveTab('routing')}
+                className={`w-full flex items-center justify-between px-3.5 py-3 rounded-[8px] text-xs font-bold uppercase tracking-wider transition ${
+                  visibleTab === 'routing'
+                    ? 'bg-[#111827] text-white'
+                    : 'text-[#4B5563] hover:text-[#111827] hover:bg-[#E5E5E5]'
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <Map className={`w-4 h-4 transition ${visibleTab === 'routing' ? 'text-white' : 'text-[#4B5563]'}`} />
+                  <span>Logistics & Routing</span>
+                </div>
+                {globalCounts.orders > 0 && (
+                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full ${
+                    visibleTab === 'routing' ? 'bg-white/20 text-white' : 'bg-white text-[#111827] border border-[#C0C0C0]'
+                  }`}>
+                    {globalCounts.orders}
+                  </span>
+                )}
+              </button>
+            )}
           </nav>
         </div>
 
@@ -320,10 +342,10 @@ export default function App() {
               <div className="flex items-center gap-2 text-[10px] font-mono font-bold uppercase tracking-wider text-[#4B5563]">
                 <span>Optimisation Console</span>
                 <span>/</span>
-                <span className="text-[#111827]">{activeTab === 'pricing' ? ' econometric OLS model' : 'CVRP solver'}</span>
+                <span className="text-[#111827]">{visibleTab === 'pricing' ? ' econometric OLS model' : 'CVRP solver'}</span>
               </div>
               <h2 className="text-md font-bold text-[#111827] mt-0.5 uppercase tracking-wide">
-                {activeTab === 'pricing' ? 'Revenue Optimizer Panel' : 'Route Allocation Panel'}
+                {visibleTab === 'pricing' ? 'Revenue Optimizer Panel' : 'Route Allocation Panel'}
               </h2>
             </div>
           </div>
@@ -348,9 +370,13 @@ export default function App() {
               </div>
             )}
 
-            <div className="w-8 h-8 rounded-[8px] bg-[#F0F0F0] border border-[#C0C0C0] flex items-center justify-center text-[#111827]">
-              <HelpCircle className="w-4 h-4 cursor-pointer hover:scale-105 transition" />
+            <div className="flex max-w-[42vw] flex-col items-end gap-1 text-[9px] font-mono uppercase sm:text-[10px]">
+              <span className="max-w-full truncate rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-bold text-indigo-800">
+                {currentUser.role} · {currentUser.tenant_id}
+              </span>
+              <span className="hidden max-w-full truncate text-[#4B5563] sm:block">{currentUser.email}</span>
             </div>
+            <button onClick={() => { clearTokens(); setCurrentUser(null); }} className="rounded border border-[#C0C0C0] px-3 py-2 text-xs font-bold">Sign out</button>
           </div>
         </header>
 
@@ -365,14 +391,15 @@ export default function App() {
 
           {/* Render Active Module */}
           <div className="relative z-10 max-w-7xl mx-auto h-full">
-            {activeTab === 'pricing' ? (
-              <PricingEngine />
-            ) : (
+            {visibleTab === 'pricing' && canAccessPricing ? (
+              <PricingEngine currentUser={currentUser} />
+            ) : visibleTab === 'routing' && canAccessRouting ? (
               <RoutingModule 
+                currentUser={currentUser}
                 onDriversChange={(count) => setGlobalCounts(prev => ({ ...prev, drivers: count }))}
                 onOrdersChange={(count) => setGlobalCounts(prev => ({ ...prev, orders: count }))}
               />
-            )}
+            ) : <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">This module is not available for your role.</div>}
           </div>
         </div>
 

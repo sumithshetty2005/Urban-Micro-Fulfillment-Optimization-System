@@ -1,12 +1,15 @@
-FROM node:18-alpine
-
-WORKDIR /app
-
+FROM node:22-alpine AS build
+WORKDIR /workspace
+ARG VITE_ENABLE_DEMO_LOGIN=false
+ARG VITE_DEMO_USER_PASSWORD=
+ENV VITE_ENABLE_DEMO_LOGIN=${VITE_ENABLE_DEMO_LOGIN} VITE_DEMO_USER_PASSWORD=${VITE_DEMO_USER_PASSWORD}
 COPY package*.json ./
-RUN npm install
-
+RUN npm ci
 COPY . .
+RUN npm run build
 
-EXPOSE 5173
-
-CMD ["npm", "run", "dev", "--", "--host"]
+FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+COPY --from=build /workspace/dist /usr/share/nginx/html
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 CMD wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1

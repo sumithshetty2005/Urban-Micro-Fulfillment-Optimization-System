@@ -1,4 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import useJobPoller from '../hooks/useJobPoller';
+import { apiFetch, readApiResponse } from '../api/client';
 import { 
   MapPin, 
   Truck, 
@@ -20,7 +23,13 @@ import {
   Sliders,
   Sparkles,
   Clock,
-  Target
+  Target,
+  Maximize2,
+  Minimize2,
+  ArrowUp,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight
 } from 'lucide-react';
 
 // Color map for drivers (premium, high-contrast colors)
@@ -36,7 +45,9 @@ const DRIVER_COLORS = {
   "driver_default": { stroke: "#64748b", fill: "#94a3b8", bg: "bg-slate-500/10", border: "border-slate-505/30", text: "text-slate-400" }
 };
 
-export default function RoutingModule({ onDriversChange, onOrdersChange }) {
+export default function RoutingModule({ onDriversChange, onOrdersChange, currentUser }) {
+  const canSolveRoutes = ['ADMIN', 'DISPATCHER'].includes(currentUser?.role);
+  const { runJob: runRoutingJob, ...routingJobs } = useJobPoller();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -48,6 +59,11 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
   const [expandedDriver, setExpandedDriver] = useState(null); // driver key showing full stop list
   const [zoom, setZoom] = useState(1);
   const [showTraffic, setShowTraffic] = useState(false);
+  const [mapExpanded, setMapExpanded] = useState(false);
+  const [mapPan, setMapPan] = useState({ x: 0, y: 0 });
+  const [mapSize, setMapSize] = useState({ width: 600, height: 500 });
+  const mapCanvasRef = React.useRef(null);
+  const [snapshotMissing, setSnapshotMissing] = useState(false);
 
   // Optimization Parameters State
   const [ordersCount, setOrdersCount] = useState(25);
@@ -73,27 +89,15 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
     }
   }, [ordersCount, onOrdersChange]);
 
-  const fetchRouting = () => {
+  const fetchRouting = useCallback(() => {
     setLoading(true);
     setError(null);
     
-    const params = new URLSearchParams({
-      num_drivers: driverCount.toString(),
-      capacity_limit_kg: capacity.toString(),
-      num_orders: ordersCount.toString(),
-      fuel_price: fuelPrice.toString(),
-      mileage: mileage.toString(),
-      max_delivery_time: maxDeliveryTime.toString(),
-      optimization_goal: optimizationGoal,
-      enable_priority: enablePriority ? 'true' : 'false',
-      driver_mode: driverMode
-    });
-
-    fetch(`/api/routing?${params.toString()}`)
-      .then(res => {
-        if (!res.ok) throw new Error('CVRP optimization solver failed');
-        return res.json();
-      })
+    runRoutingJob('/api/routing/solve', {
+      num_drivers: driverCount, capacity_limit_kg: capacity, num_orders: ordersCount,
+      fuel_price: fuelPrice, mileage, max_delivery_time: maxDeliveryTime,
+      optimization_goal: optimizationGoal, enable_priority: enablePriority, driver_mode: driverMode,
+    })
       .then(data => {
         setData(data);
         
@@ -118,16 +122,76 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
       })
       .catch(err => {
         console.error(err);
-        setError('Logistics optimization engine timed out. Ensure the backend is active.');
+        setError(err.message || 'Logistics optimization failed.');
         setLoading(false);
       });
-  };
+  }, [runRoutingJob, driverCount, capacity, ordersCount, fuelPrice, mileage, maxDeliveryTime,
+      optimizationGoal, enablePriority, driverMode]);
 
   useEffect(() => {
-    fetchRouting();
-  }, []);
+    if (canSolveRoutes) {
+      fetchRouting();
+      return;
+    }
+    let active = true;
+    apiFetch('/api/routing/latest')
+      .then(async response => {
+        if (response.status === 404) return null;
+        const payload = await readApiResponse(response);
+        if (!response.ok) {
+          throw new Error(payload.detail || `Request failed (${response.status})`);
+        }
+        return payload;
+      })
+      .then(snapshot => {
+        if (!active) return;
+        if (!snapshot) setSnapshotMissing(true);
+        else {
+          const result = snapshot.result || snapshot;
+          setData(result);
+          setVisibleDrivers(Object.fromEntries(Object.keys(result.routes || {}).map(key => [key, true])));
+        }
+        setLoading(false);
+      })
+      .catch(err => {
+        if (!active) return;
+        setError(err.message || 'Could not load the latest routing snapshot.');
+        setLoading(false);
+      });
+    return () => { active = false; };
+    // Only kick off an automatic solve when role access changes, not when inputs change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canSolveRoutes]);
 
-  if (loading) {
+  useEffect(() => {
+    if (!mapExpanded) return undefined;
+    const onKeyDown = event => {
+      if (event.key === 'Escape') setMapExpanded(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mapExpanded]);
+
+  useEffect(() => {
+    const canvas = mapCanvasRef.current;
+    if (!canvas) return undefined;
+    const measureCanvas = () => {
+      const { width, height } = canvas.getBoundingClientRect();
+      if (width > 0 && height > 0) setMapSize({ width, height });
+    };
+    measureCanvas();
+    window.addEventListener('resize', measureCanvas);
+    const observer = typeof ResizeObserver === 'undefined'
+      ? null
+      : new ResizeObserver(measureCanvas);
+    observer?.observe(canvas);
+    return () => {
+      window.removeEventListener('resize', measureCanvas);
+      observer?.disconnect();
+    };
+  }, [mapExpanded, data]);
+
+  if (loading && !data) {
     return (
       <div className="flex flex-col items-center justify-center h-96 space-y-6">
         <div className="relative w-48 h-32 flex items-center justify-center">
@@ -157,7 +221,7 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
             Solving Capacitated Vehicle Routing
           </h4>
           <p className="text-xs text-[#4B5563] font-mono">
-            Running sweep heuristics & OR-Tools integer programming...
+            {routingJobs.job?.stage || 'Queued for OR-Tools'} · {routingJobs.job?.progress || 0}%
           </p>
         </div>
       </div>
@@ -165,20 +229,28 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
   }
 
   if (error || !data) {
+    if (!canSolveRoutes) {
+      return (
+        <div className="mx-auto mt-12 max-w-xl space-y-3 rounded-2xl border border-blue-200 bg-blue-50 p-6 text-slate-700">
+          <h3 className="flex items-center gap-2 text-lg font-bold text-blue-900"><Info className="h-5 w-5" />Read-only routing snapshot</h3>
+          <p className="text-sm">{snapshotMissing ? 'No route allocation snapshot is available for this workspace yet.' : (error || 'The latest route allocation could not be loaded.')}</p>
+        </div>
+      );
+    }
     return (
       <div className="p-6 rounded-2xl border border-red-500/20 bg-red-500/10 text-red-300 max-w-xl mx-auto mt-12 space-y-4">
         <h3 className="text-lg font-bold flex items-center gap-2 text-red-400">
           <Info className="w-5 h-5" />
           Logistics Engine Offline
         </h3>
-        <p className="text-sm text-slate-300">{error || 'Unknown error occurred.'}</p>
-        <button 
+        <p className="text-sm text-slate-300">{!canSolveRoutes ? 'Your role can view routing data but cannot start a solve.' : (error || 'Unknown error occurred.')}</p>
+        {canSolveRoutes && <button
           onClick={fetchRouting}
           className="px-4 py-2 bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 rounded-lg text-xs font-semibold flex items-center gap-2 transition"
         >
           <RefreshCw className="w-3.5 h-3.5" />
           Retry Optimization
-        </button>
+        </button>}
       </div>
     );
   }
@@ -195,6 +267,10 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
     route.stops.forEach(stop => {
       allLats.push(stop.lat);
       allLngs.push(stop.lng);
+    });
+    (route.geometry || []).forEach(([lng, lat]) => {
+      allLats.push(lat);
+      allLngs.push(lng);
     });
   });
 
@@ -217,8 +293,8 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
   };
 
   // SVG dimensions
-  const svgWidth = 600;
-  const svgHeight = 500;
+  const svgWidth = mapSize.width;
+  const svgHeight = mapSize.height;
 
   // Project Lat/Lng coordinates to SVG coordinate system
   const project = (lat, lng) => {
@@ -237,8 +313,254 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
     }));
   };
 
+  const mapPanel = (
+    <div className={`glass-panel relative flex flex-col dark-map-container ${
+      mapExpanded
+        ? 'h-full min-h-0 flex-1 overflow-hidden rounded-none border-0 bg-transparent p-0 shadow-none'
+        : 'flex-grow justify-between overflow-hidden rounded-2xl p-4'
+    }`}>
+      {/* Map Header Overlay */}
+      <div className="z-10 mb-3 flex items-center justify-between rounded-xl border border-[#1E293B] bg-[#0B0F19]/95 p-2.5 text-[#F8FAFC] backdrop-blur-md">
+        <span className="flex items-center gap-1.5 text-[10px] font-bold text-[#F1F5F9]">
+          <MapIcon className="h-3.5 w-3.5 text-[#8b5cf6]" />
+          Navi Mumbai Distribution Area
+          <span className="text-[#94A3B8]">•</span>
+          <span className="font-mono text-[9px] text-[#94A3B8]">{depotLat.toFixed(4)}°N, {depotLng.toFixed(4)}°E</span>
+        </span>
+        <button
+          type="button"
+          onClick={() => setMapExpanded(value => !value)}
+          className="flex items-center gap-1.5 rounded-md border border-slate-700 px-2 py-1 text-[9px] font-semibold text-slate-200 hover:bg-slate-800"
+        >
+          {mapExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          {mapExpanded ? 'Exit Full View' : 'Full View'}
+        </button>
+      </div>
+
+      {/* SVG Interactive Area */}
+      <div
+        ref={mapCanvasRef}
+        className={`relative w-full overflow-hidden rounded-xl border border-[#1E293B] bg-[#070A13] shadow-inner ${
+          mapExpanded ? 'h-full min-h-0 flex-1' : 'min-h-[460px]'
+        } flex items-center justify-center p-1`}
+      >
+        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_80%_80%_at_50%_-20%,rgba(99,102,241,0.08),rgba(255,255,255,0))]" />
+        <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_right,#1E293B_1px,transparent_1px),linear-gradient(to_bottom,#1E293B_1px,transparent_1px)] bg-[size:24px_24px] opacity-25" />
+
+        <svg
+          viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+          preserveAspectRatio="none"
+          className="relative z-10 h-full w-full transition-transform duration-300"
+          style={{ transform: `translate(${mapPan.x}px, ${mapPan.y}px) scale(${zoom})`, transformOrigin: 'center' }}
+        >
+          {/* Draw Route Lines */}
+          {Object.entries(routes).map(([driverKey, route]) => {
+            if (!visibleDrivers[driverKey]) return null;
+
+            const color = DRIVER_COLORS[driverKey] || DRIVER_COLORS.driver_default;
+            const isHovered = activeDriver === driverKey;
+
+            return (
+              <g
+                key={`path-${driverKey}`}
+                className="transition duration-300"
+                style={{ opacity: activeDriver && !isHovered ? 0.25 : 1 }}
+              >
+                {(() => {
+                  const geometry = route.geometry?.length
+                    ? route.geometry
+                    : route.stops.map(stop => [stop.lng, stop.lat]);
+                  const points = geometry.map(([lng, lat]) => {
+                    const point = project(lat, lng);
+                    return `${point.x},${point.y}`;
+                  }).join(' ');
+                  return <>
+                    <polyline points={points} fill="none" stroke={color.stroke}
+                      strokeWidth={isHovered ? 5 : 3} strokeOpacity={isHovered ? 0.32 : 0.16} />
+                    <polyline points={points} fill="none" stroke={color.stroke}
+                      strokeWidth={isHovered ? 2.5 : 1.5} strokeDasharray={isHovered ? '8 6' : '5 5'}
+                      strokeOpacity={isHovered ? 1 : 0.75}>
+                      <animate attributeName="stroke-dashoffset" values="100;0"
+                        dur={isHovered ? '5s' : '10s'} repeatCount="indefinite" />
+                    </polyline>
+                  </>;
+                })()}
+              </g>
+            );
+          })}
+
+          {/* Draw Customer Delivery Nodes */}
+          {Object.entries(routes).map(([driverKey, route]) => {
+            if (!visibleDrivers[driverKey]) return null;
+            const color = DRIVER_COLORS[driverKey] || DRIVER_COLORS.driver_default;
+            const isDriverHovered = activeDriver === driverKey;
+
+            return (
+              <g
+                key={`nodes-${driverKey}`}
+                style={{ opacity: activeDriver && !isDriverHovered ? 0.25 : 1 }}
+                className="transition duration-300"
+              >
+                {route.stops.map((stop, idx) => {
+                  if (stop.order_id === 'DEPOT') return null;
+                  const pos = project(stop.lat, stop.lng);
+                  const isStopHovered = hoveredStop?.order_id === stop.order_id;
+
+                  return (
+                    <g
+                      key={`node-${stop.order_id}`}
+                      transform={`translate(${pos.x}, ${pos.y})`}
+                      onMouseEnter={() => {
+                        setHoveredStop({ ...stop, driverKey });
+                        setActiveDriver(driverKey);
+                      }}
+                      onMouseLeave={() => {
+                        setHoveredStop(null);
+                        setActiveDriver(null);
+                      }}
+                      className="cursor-pointer"
+                    >
+                      {isStopHovered && (
+                        <circle r={12} fill="none" stroke={color.stroke} strokeWidth={2} className="animate-ping" />
+                      )}
+                      <circle
+                        r={isStopHovered ? 7.5 : 5}
+                        fill={stop.is_priority ? '#f43f5e' : (isStopHovered ? '#0f172a' : color.fill)}
+                        stroke={stop.is_priority ? '#fb7185' : color.stroke}
+                        strokeWidth={stop.is_priority ? 3 : 2}
+                        className="transition-all duration-150 shadow-md"
+                      />
+                      <text
+                        y={-10}
+                        textAnchor="middle"
+                        fill={stop.is_priority ? '#f87171' : '#94a3b8'}
+                        fontSize={stop.is_priority ? 10 : 8}
+                        fontWeight="bold"
+                        className="font-mono select-none"
+                      >
+                        {stop.is_priority ? '★' : `#${stop.stop_number}`}
+                      </text>
+                    </g>
+                  );
+                })}
+              </g>
+            );
+          })}
+
+          {/* Draw Depot Pin */}
+          <g
+            transform={`translate(${depotPos.x}, ${depotPos.y})`}
+            className="cursor-pointer"
+            onMouseEnter={() => setHoveredStop({ order_id: 'DEPOT', name: metrics.depot.name, lat: depotLat, lng: depotLng })}
+            onMouseLeave={() => setHoveredStop(null)}
+          >
+            <circle r={18} fill="rgba(244, 63, 94, 0.15)" className="animate-pulse" />
+            <circle r={8} fill="#f43f5e" stroke="#0f172a" strokeWidth={2} className="shadow-lg" />
+            <polygon points="0,-4 3,2 -3,2" fill="white" transform="scale(0.8)" />
+          </g>
+        </svg>
+
+        {hoveredStop && (
+          <div className="glass-panel-glow absolute bottom-3 left-3 right-3 z-30 flex animate-fadeIn items-center justify-between rounded-xl border border-indigo-500/25 bg-[#0B0F19]/90 p-3 text-xs text-slate-100">
+            <div className="flex items-center gap-2">
+              <div className={`rounded-lg p-1.5 ${hoveredStop.order_id === 'DEPOT' ? 'border border-rose-500/20 bg-rose-500/10 text-rose-400' : 'border border-indigo-500/20 bg-indigo-500/10 text-indigo-400'}`}>
+                {hoveredStop.order_id === 'DEPOT' ? <MapPin className="h-3.5 w-3.5" /> : <Package className="h-3.5 w-3.5" />}
+              </div>
+              <div>
+                <p className="flex items-center gap-1.5 text-[11px] font-bold text-slate-100">
+                  {hoveredStop.order_id === 'DEPOT' ? 'Central Depot' : `Order: ${hoveredStop.order_id}`}
+                  {hoveredStop.is_priority && <span className="rounded bg-rose-500/20 px-1 py-0.5 text-[8px] font-bold uppercase tracking-wider text-rose-450">Express Priority</span>}
+                  {hoveredStop.stop_number && <span className="rounded border border-slate-700 bg-slate-800 px-1.5 text-[9px] font-mono text-indigo-300">Stop #{hoveredStop.stop_number}</span>}
+                </p>
+                <p className="mt-0.5 text-[9px] font-mono text-slate-400">Lat: {hoveredStop.lat.toFixed(5)} | Lng: {hoveredStop.lng.toFixed(5)}</p>
+              </div>
+            </div>
+            {hoveredStop.order_id !== 'DEPOT' && (
+              <div className="text-right">
+                <p className="text-[9px] font-semibold uppercase tracking-wider text-slate-400">Weight</p>
+                <p className="mt-0.5 font-mono font-bold text-emerald-400">{hoveredStop.weight_kg.toFixed(2)} KG</p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Zoom Controls Overlay */}
+        <div className="absolute bottom-3 right-3 z-30 flex items-center gap-1 rounded-lg border border-[#1E293B] bg-[#0B0F19]/90 p-1 shadow-lg backdrop-blur-md">
+          <div className="mr-1 grid grid-cols-3 gap-0.5" aria-label="Map pan controls">
+            <span /><button aria-label="Pan map up" onClick={() => setMapPan(p => ({ ...p, y: p.y + 30 }))}><ArrowUp className="h-3 w-3" /></button><span />
+            <button aria-label="Pan map left" onClick={() => setMapPan(p => ({ ...p, x: p.x + 30 }))}><ArrowLeft className="h-3 w-3" /></button><button aria-label="Reset map pan" onClick={() => setMapPan({ x: 0, y: 0 })}>·</button><button aria-label="Pan map right" onClick={() => setMapPan(p => ({ ...p, x: p.x - 30 }))}><ArrowRight className="h-3 w-3" /></button>
+            <span /><button aria-label="Pan map down" onClick={() => setMapPan(p => ({ ...p, y: p.y - 30 }))}><ArrowDown className="h-3 w-3" /></button><span />
+          </div>
+          <button onClick={() => setZoom(prev => Math.min(3, prev + 0.25))} className="flex h-6 w-6 items-center justify-center rounded bg-[#1E293B] text-xs font-bold text-slate-300 transition hover:bg-[#334155] hover:text-white">+</button>
+          <button onClick={() => setZoom(prev => Math.max(1, prev - 0.25))} className="flex h-6 w-6 items-center justify-center rounded bg-[#1E293B] text-xs font-bold text-slate-300 transition hover:bg-[#334155] hover:text-white">-</button>
+          <button onClick={() => { setZoom(1); setMapPan({ x: 0, y: 0 }); }} className="flex h-6 w-6 items-center justify-center rounded bg-[#1E293B] text-[8px] font-bold text-slate-300 transition hover:bg-[#334155] hover:text-white">RST</button>
+          <div className="mx-0.5 h-3 w-px bg-[#1E293B]" />
+          <button
+            onClick={() => setShowTraffic(prev => !prev)}
+            className={`flex h-6 items-center gap-1 rounded px-1.5 text-[8px] font-bold uppercase transition ${
+              showTraffic ? 'border border-red-500/40 bg-red-500/20 text-red-400' : 'border border-transparent bg-[#1E293B] text-slate-300 hover:bg-[#334155]'
+            }`}
+          >
+            <span className={`h-1 w-1 rounded-full bg-red-500 ${showTraffic ? 'animate-ping' : ''}`} />
+            TRAFFIC
+          </button>
+        </div>
+      </div>
+
+      {/* Map Footer Legend */}
+      <div className="mt-3.5 flex flex-none flex-wrap justify-center gap-2.5 text-xs font-semibold">
+        <span className="flex items-center gap-1.5 text-[10px] text-slate-400">
+          <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+          Depot
+        </span>
+        {Object.entries(routes).map(([driverKey]) => {
+          const color = DRIVER_COLORS[driverKey] || DRIVER_COLORS.driver_default;
+          return (
+            <button
+              key={`legend-${driverKey}`}
+              onClick={() => toggleVisibility(driverKey)}
+              className={`flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] transition ${
+                visibleDrivers[driverKey]
+                  ? `${color.bg} ${color.border} ${color.text}`
+                  : 'bg-slate-900 border-slate-850 text-slate-400 line-through'
+              }`}
+            >
+              <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: visibleDrivers[driverKey] ? color.fill : '#64748b' }} />
+              {driverKey.replace('_', ' ')}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
   return (
     <div className="space-y-6 animate-fadeIn">
+      {mapExpanded && createPortal(
+        <>
+          <button
+            type="button"
+            aria-label="Close full view"
+            onClick={() => setMapExpanded(false)}
+            className="fixed inset-0 z-[9998] border-0 bg-slate-950/80 p-0 backdrop-blur-sm"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navi Mumbai route map full view"
+            className="fixed inset-4 z-[9999] flex flex-col overflow-hidden rounded-2xl border border-slate-700 bg-[#0B1120] p-4 shadow-2xl"
+          >
+            {mapPanel}
+          </div>
+        </>,
+        document.body,
+      )}
+      {!canSolveRoutes && <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900">Read-Only Mode: Viewing latest optimization snapshot. Switch to Pricing Analyst or Dispatcher to run new simulations.</div>}
+      {loading && data && (
+        <div role="status" className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-4 py-2 text-xs text-indigo-200">
+          {routingJobs.job?.stage || 'Optimization queued'} · {routingJobs.job?.progress || 0}%
+        </div>
+      )}
       {/* Top dashboard header bar */}
       <div className="flex items-center justify-between p-4 bg-[#F8FAFC] rounded-2xl border border-[#E2E8F0] shadow-sm">
         <div>
@@ -254,7 +576,7 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Side Control Panel: Optimization Config (lg:col-span-4) */}
-        <div className="lg:col-span-4 space-y-4">
+        {canSolveRoutes && <div className="lg:col-span-4 space-y-4">
           <div className="glass-panel p-5 rounded-2xl border border-slate-800 space-y-5">
             <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2 border-b border-slate-850 pb-2.5">
               <Sliders className="w-4 h-4 text-indigo-400" />
@@ -424,15 +746,15 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
             </div>
 
             {/* Run Optimization Button */}
-            <button 
+            {canSolveRoutes && <button
               onClick={fetchRouting}
               className="w-full flex items-center justify-center gap-2 bg-[#4F46E5] hover:bg-indigo-500 text-white font-bold text-xs py-2.5 rounded-lg border border-indigo-400/30 transition shadow-lg shadow-indigo-600/15 active:scale-[0.98]"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Run Optimization
-            </button>
+            </button>}
           </div>
-        </div>
+        </div>}
 
         {/* Right Side Panels: KPI, Map & Cards (lg:col-span-8) */}
         <div className="lg:col-span-8 space-y-6">
@@ -497,8 +819,8 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
           <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
             
             {/* Interactive SVG Map (col-span-7) */}
-            <div className="md:col-span-7 flex flex-col space-y-4">
-              <div className="glass-panel p-4 rounded-2xl relative overflow-hidden flex flex-col justify-between flex-grow dark-map-container">
+            <div className={`md:col-span-7 flex flex-col space-y-4 ${mapExpanded ? 'hidden' : ''}`}>
+              <div className={`glass-panel p-4 rounded-2xl relative overflow-hidden flex flex-col justify-between flex-grow dark-map-container ${mapExpanded ? 'fixed inset-4 z-50 !m-0 h-auto overflow-y-auto' : ''}`}>
                 
                 {/* Map Header Overlay */}
                 <div className="flex items-center justify-between z-10 bg-[#0B0F19]/95 p-2.5 rounded-xl border border-[#1E293B] backdrop-blur-md mb-3 text-[#F8FAFC]">
@@ -506,20 +828,18 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
                     <MapIcon className="w-3.5 h-3.5 text-[#8b5cf6]" />
                     Navi Mumbai Distribution Area
                   </span>
-                  <span className="text-[9px] text-[#94A3B8] font-mono">
-                    {depotLat.toFixed(4)}°N, {depotLng.toFixed(4)}°E
-                  </span>
+                  <div className="flex items-center gap-3"><span className="text-[9px] text-[#94A3B8] font-mono">{depotLat.toFixed(4)}°N, {depotLng.toFixed(4)}°E</span><button type="button" onClick={() => setMapExpanded(value => !value)} className="flex items-center gap-1.5 rounded-md border border-slate-700 px-2 py-1 text-[9px] font-semibold text-slate-200 hover:bg-slate-800">{mapExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}{mapExpanded ? 'Exit Full View' : 'Full View'}</button></div>
                 </div>
 
                 {/* SVG Interactive Area */}
-                <div className="relative aspect-video w-full bg-[#070A13] rounded-xl overflow-hidden border border-[#1E293B] shadow-inner flex items-center justify-center p-1">
+                <div className={`relative ${mapExpanded ? 'h-[calc(100vh-210px)] min-h-[460px]' : 'min-h-[460px]'} w-full bg-[#070A13] rounded-xl overflow-hidden border border-[#1E293B] shadow-inner flex items-center justify-center p-1`}>
                   <div className="absolute inset-0 bg-[radial-gradient(ellipse_80%_80%_at_50%_-20%,rgba(99,102,241,0.08),rgba(255,255,255,0))]" />
                   <div className="absolute inset-0 bg-[linear-gradient(to_right,#1E293B_1px,transparent_1px),linear-gradient(to_bottom,#1E293B_1px,transparent_1px)] bg-[size:24px_24px] opacity-25" />
 
                   <svg 
                     viewBox={`0 0 ${svgWidth} ${svgHeight}`} 
                     className="w-full h-full relative z-10 transition-transform duration-300"
-                    style={{ transform: `scale(${zoom})`, transformOrigin: 'center' }}
+                    style={{ transform: `translate(${mapPan.x}px, ${mapPan.y}px) scale(${zoom})`, transformOrigin: 'center' }}
                   >
                     {/* Draw Route Lines */}
                     {Object.entries(routes).map(([driverKey, route]) => {
@@ -534,44 +854,25 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
                           className="transition duration-300"
                           style={{ opacity: activeDriver && !isHovered ? 0.25 : 1 }}
                         >
-                          {route.stops.map((stop, i) => {
-                            if (i === 0) return null;
-                            const prevPos = project(route.stops[i - 1].lat, route.stops[i - 1].lng);
-                            const currPos = project(stop.lat, stop.lng);
-
-                            return (
-                              <g key={`leg-${driverKey}-${i}`}>
-                                <line
-                                  x1={prevPos.x}
-                                  y1={prevPos.y}
-                                  x2={currPos.x}
-                                  y2={currPos.y}
-                                  stroke={color.stroke}
-                                  strokeWidth={isHovered ? 5 : 2}
-                                  strokeOpacity={isHovered ? 0.4 : 0.15}
-                                  className="transition duration-200"
-                                />
-                                <line
-                                  x1={prevPos.x}
-                                  y1={prevPos.y}
-                                  x2={currPos.x}
-                                  y2={currPos.y}
-                                  stroke={color.stroke}
-                                  strokeWidth={isHovered ? 2.5 : 1.5}
-                                  strokeDasharray={isHovered ? "8 6" : "5 5"}
-                                  strokeOpacity={isHovered ? 1 : 0.65}
-                                  className="transition-all"
-                                >
-                                  <animate 
-                                    attributeName="stroke-dashoffset" 
-                                    values="100;0" 
-                                    dur={isHovered ? "5s" : "10s"} 
-                                    repeatCount="indefinite" 
-                                  />
-                                </line>
-                              </g>
-                            );
-                          })}
+                          {(() => {
+                            const geometry = route.geometry?.length
+                              ? route.geometry
+                              : route.stops.map(stop => [stop.lng, stop.lat]);
+                            const points = geometry.map(([lng, lat]) => {
+                              const point = project(lat, lng);
+                              return `${point.x},${point.y}`;
+                            }).join(' ');
+                            return <>
+                              <polyline points={points} fill="none" stroke={color.stroke}
+                                strokeWidth={isHovered ? 5 : 3} strokeOpacity={isHovered ? 0.32 : 0.16} />
+                              <polyline points={points} fill="none" stroke={color.stroke}
+                                strokeWidth={isHovered ? 2.5 : 1.5} strokeDasharray={isHovered ? "8 6" : "5 5"}
+                                strokeOpacity={isHovered ? 1 : 0.75}>
+                                <animate attributeName="stroke-dashoffset" values="100;0"
+                                  dur={isHovered ? "5s" : "10s"} repeatCount="indefinite" />
+                              </polyline>
+                            </>;
+                          })()}
                         </g>
                       );
                     })}
@@ -694,6 +995,11 @@ export default function RoutingModule({ onDriversChange, onOrdersChange }) {
 
                   {/* Zoom Controls Overlay */}
                   <div className="absolute bottom-3 right-3 z-30 flex items-center gap-1 bg-[#0B0F19]/90 border border-[#1E293B] p-1 rounded-lg shadow-lg backdrop-blur-md">
+                    <div className="grid grid-cols-3 gap-0.5 mr-1" aria-label="Map pan controls">
+                      <span /><button aria-label="Pan map up" onClick={() => setMapPan(p => ({ ...p, y: p.y + 30 }))}><ArrowUp className="h-3 w-3" /></button><span />
+                      <button aria-label="Pan map left" onClick={() => setMapPan(p => ({ ...p, x: p.x + 30 }))}><ArrowLeft className="h-3 w-3" /></button><button aria-label="Reset map pan" onClick={() => setMapPan({ x: 0, y: 0 })}>·</button><button aria-label="Pan map right" onClick={() => setMapPan(p => ({ ...p, x: p.x - 30 }))}><ArrowRight className="h-3 w-3" /></button>
+                      <span /><button aria-label="Pan map down" onClick={() => setMapPan(p => ({ ...p, y: p.y - 30 }))}><ArrowDown className="h-3 w-3" /></button><span />
+                    </div>
                     <button 
                       onClick={() => setZoom(prev => Math.min(3, prev + 0.25))}
                       className="w-6 h-6 flex items-center justify-center text-xs font-bold text-slate-300 hover:text-white bg-[#1E293B] hover:bg-[#334155] rounded transition"

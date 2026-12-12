@@ -1,4 +1,6 @@
 import React, { useState, useEffect } from 'react';
+import useJobPoller from '../hooks/useJobPoller';
+import { apiFetch, readApiResponse } from '../api/client';
 import { 
   LineChart, 
   Line, 
@@ -25,12 +27,30 @@ import {
   HelpCircle
 } from 'lucide-react';
 
-export default function PricingEngine() {
+export function formatNumber(value, digits = 2) {
+  return Number.isFinite(Number(value)) ? Number(value).toFixed(digits) : '—';
+}
+
+export function predictBoundedDemand(logDemand, pricingData) {
+  const logMin = Number.isFinite(Number(pricingData?.prediction_log_min))
+    ? Number(pricingData.prediction_log_min)
+    : 0;
+  const logMax = Number.isFinite(Number(pricingData?.prediction_log_max))
+    ? Number(pricingData.prediction_log_max)
+    : Math.log1p(10000);
+  return Math.max(0, Math.expm1(Math.min(logMax, Math.max(logMin, logDemand))));
+}
+
+export default function PricingEngine({ currentUser }) {
+  const canManagePricing = ['ADMIN', 'PRICING_ANALYST'].includes(currentUser?.role);
+  const isReadOnly = !canManagePricing;
+  const { runJob: runPricingJob, ...pricingJobs } = useJobPoller();
   const [skus, setSkus] = useState([]);
   const [selectedSku, setSelectedSku] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [pricingData, setPricingData] = useState(null);
+  const [snapshotMissing, setSnapshotMissing] = useState(false);
   const [showFormulaInfo, setShowFormulaInfo] = useState(false);
   const [showXaiPanel, setShowXaiPanel] = useState(true);
   const [aiExplanation, setAiExplanation] = useState('');
@@ -58,10 +78,10 @@ export default function PricingEngine() {
 
   // Fetch unique SKUs
   useEffect(() => {
-    fetch('/api/skus')
+    apiFetch('/api/skus')
       .then(res => {
         if (!res.ok) throw new Error('Failed to fetch SKUs list');
-        return res.json();
+        return readApiResponse(res);
       })
       .then(data => {
         if (data.skus && data.skus.length > 0) {
@@ -83,33 +103,45 @@ export default function PricingEngine() {
     if (!selectedSku) return;
     setLoading(true);
     setError(null);
-    fetch(`/api/pricing?sku_id=${selectedSku}`)
-      .then(res => {
-        if (!res.ok) throw new Error(`Optimization failed for ${selectedSku}`);
-        return res.json();
-      })
+    setSnapshotMissing(false);
+    const loadData = canManagePricing
+      ? runPricingJob('/api/pricing/optimize', { sku_id: selectedSku, inventory: 250, period: 'Last Quarter' })
+      : apiFetch(`/api/pricing/latest/${encodeURIComponent(selectedSku)}`)
+        .then(async response => {
+          if (response.status === 404) return null;
+          const data = await readApiResponse(response);
+          if (!response.ok) throw new Error(data.detail || 'Could not load the latest pricing snapshot');
+          return data;
+        });
+    loadData
       .then(data => {
+        if (!data) {
+          setPricingData(null);
+          setSnapshotMissing(true);
+          setLoading(false);
+          return;
+        }
         setPricingData(data);
         
         // Initialize What-If Simulation Slider values to match base states
         setSimPrice(data.metrics.current_price);
-        setSimCompPrice(data.baselines.mean_comp_price);
-        setSimPromo(data.baselines.mean_promo > 0.5 ? 1 : 0);
-        setSimTemp(data.baselines.mean_temp);
-        setSimRain(data.baselines.mean_rain > 0.5 ? 1 : 0);
-        setSimWeekend(data.baselines.mean_weekend > 0.5 ? 1 : 0);
-        setSimFestival(data.baselines.mean_festival > 0.5 ? 1 : 0);
-        setSimHoliday(data.baselines.mean_holiday > 0.5 ? 1 : 0);
+        setSimCompPrice(data.baselines?.mean_comp_price ?? data.metrics.current_price);
+        setSimPromo(data.baselines?.mean_promo > 0.5 ? 1 : 0);
+        setSimTemp(data.baselines?.mean_temp ?? 25);
+        setSimRain(data.baselines?.mean_rain > 0.5 ? 1 : 0);
+        setSimWeekend(data.baselines?.mean_weekend > 0.5 ? 1 : 0);
+        setSimFestival(data.baselines?.mean_festival > 0.5 ? 1 : 0);
+        setSimHoliday(data.baselines?.mean_holiday > 0.5 ? 1 : 0);
         setSimTod('Evening'); // Default reference period for preview
         
         setLoading(false);
       })
       .catch(err => {
         console.error(err);
-        setError(`Failed to retrieve optimization for ${selectedSku}`);
+        setError(err.message || `Failed to retrieve optimization for ${selectedSku}`);
         setLoading(false);
       });
-  }, [selectedSku]);
+  }, [selectedSku, canManagePricing, runPricingJob]);
 
   // Reset What-If parameters back to baseline means
   const resetToBaselines = () => {
@@ -166,8 +198,8 @@ export default function PricingEngine() {
       inventory: simInventory
     }).toString();
 
-    fetch(`/api/pricing/explain?${query}`)
-      .then(res => res.json())
+    apiFetch(`/api/pricing/explain?${query}`)
+      .then(readApiResponse)
       .then(data => {
         setAiExplanation(data.explanation.replace(/\*\*/g, ''));
         setAiLoading(false);
@@ -223,7 +255,10 @@ export default function PricingEngine() {
     else if (nextTod === "Evening") baselineLog += coefs.beta_tod_evening;
     else if (nextTod === "Night") baselineLog += coefs.beta_tod_night;
 
-    const calculatedDemand = Math.max(0, Math.exp(baselineLog + coefs.beta_1 * Math.log(nextPrice)) - 1.0);
+    const calculatedDemand = predictBoundedDemand(
+      baselineLog + coefs.beta_1 * Math.log(nextPrice),
+      pricingData,
+    );
     const calculatedRevenue = nextPrice * calculatedDemand;
     const calculatedProfit = (nextPrice - unit_cost) * calculatedDemand;
 
@@ -249,8 +284,8 @@ export default function PricingEngine() {
       inventory: simInventory
     }).toString();
 
-    fetch(`/api/pricing/explain?${query}`)
-      .then(res => res.json())
+    apiFetch(`/api/pricing/explain?${query}`)
+      .then(readApiResponse)
       .then(data => {
         setAiExplanation(data.explanation.replace(/\*\*/g, ''));
         setAiLoading(false);
@@ -262,31 +297,19 @@ export default function PricingEngine() {
       });
   };
 
-  const handleRetrain = () => {
+  const handleRetrain = async () => {
     setRetrainLoading(true);
     setRetrainStatus(null);
-
-    fetch(`/api/pricing/retrain?period=${retrainPeriod}`, { method: 'POST' })
-      .then(res => {
-        if (!res.ok) throw new Error('Retraining failed');
-        return res.json();
-      })
-      .then(data => {
-        setRetrainStatus({ type: 'success', message: data.message });
-        
-        // Re-fetch model coefficients with the newly active period context
-        return fetch(`/api/pricing?sku_id=${selectedSku}&inventory=${simInventory}&period=${retrainPeriod}`);
-      })
-      .then(res => res.json())
-      .then(data => {
-        setPricingData(data);
-        setRetrainLoading(false);
-      })
-      .catch(err => {
-        console.error(err);
-        setRetrainStatus({ type: 'error', message: 'Model retraining failed. Check server logs.' });
-        setRetrainLoading(false);
-      });
+    try {
+      await runPricingJob('/api/pricing/retrain', { period: retrainPeriod });
+      const data = await runPricingJob('/api/pricing/optimize', { sku_id: selectedSku, inventory: simInventory, period: retrainPeriod });
+      setPricingData(data);
+      setRetrainStatus({ type: 'success', message: `Model retraining completed for ${retrainPeriod}.` });
+    } catch (err) {
+      setRetrainStatus({ type: 'error', message: err.message || 'Model retraining failed.' });
+    } finally {
+      setRetrainLoading(false);
+    }
   };
 
   const handleUploadLogs = (e) => {
@@ -299,13 +322,13 @@ export default function PricingEngine() {
     const formData = new FormData();
     formData.append('file', uploadFile);
 
-    fetch('/api/upload_transactions', {
+    apiFetch('/api/upload_transactions', {
       method: 'POST',
       body: formData
     })
       .then(res => {
         if (!res.ok) throw new Error('File ingestion failed');
-        return res.json();
+        return readApiResponse(res);
       })
       .then(data => {
         setUploadStatus({ type: 'success', message: data.message });
@@ -358,8 +381,10 @@ export default function PricingEngine() {
     else if (simTod === "Night") baselineLog += coefs.beta_tod_night;
 
     // 2. Predict quantity: Q = exp(baseline_log + beta_1 * ln(Price)) - 1
-    simDemand = Math.exp(baselineLog + coefs.beta_1 * Math.log(simPrice)) - 1.0;
-    simDemand = Math.max(0, simDemand);
+    simDemand = predictBoundedDemand(
+      baselineLog + coefs.beta_1 * Math.log(simPrice),
+      pricingData,
+    );
     
     // 3. Compute revenue and profit margins
     simRevenue = simPrice * simDemand;
@@ -370,53 +395,74 @@ export default function PricingEngine() {
     // and subtract it from the current simulation demand.
     
     // Price Attribution (compare to current price vs a standard high price reference)
-    const demandWithoutPriceEffect = Math.max(0, Math.exp(baselineLog) - 1.0);
+    const demandWithoutPriceEffect = predictBoundedDemand(baselineLog, pricingData);
     const priceAttr = simDemand - demandWithoutPriceEffect;
 
     // Competitor Price Attribution (compared to competitor price = 1.0, close to log(0))
     const baselineNoComp = baselineLog - (coefs.beta_2 * Math.log(simCompPrice));
-    const demandNoComp = Math.max(0, Math.exp(baselineNoComp + coefs.beta_1 * Math.log(simPrice)) - 1.0);
+    const demandNoComp = predictBoundedDemand(
+      baselineNoComp + coefs.beta_1 * Math.log(simPrice),
+      pricingData,
+    );
     const compAttr = simDemand - demandNoComp;
 
     // Promo Attribution
     const baselineNoPromo = baselineLog - (coefs.beta_3 * simPromo);
-    const demandNoPromo = Math.max(0, Math.exp(baselineNoPromo + coefs.beta_1 * Math.log(simPrice)) - 1.0);
+    const demandNoPromo = predictBoundedDemand(
+      baselineNoPromo + coefs.beta_1 * Math.log(simPrice),
+      pricingData,
+    );
     const promoAttr = simDemand - demandNoPromo;
 
     // Temp Attribution (deviation from 25.0°C baseline reference)
     const baselineNoTemp = baselineLog - (coefs.beta_temp * simTemp);
-    const demandNoTemp = Math.max(0, Math.exp(baselineNoTemp + coefs.beta_1 * Math.log(simPrice)) - 1.0);
+    const demandNoTemp = predictBoundedDemand(
+      baselineNoTemp + coefs.beta_1 * Math.log(simPrice),
+      pricingData,
+    );
     const tempAttr = simDemand - demandNoTemp;
 
     // Rain Attribution
     const baselineNoRain = baselineLog - (coefs.beta_rain * simRain);
-    const demandNoRain = Math.max(0, Math.exp(baselineNoRain + coefs.beta_1 * Math.log(simPrice)) - 1.0);
+    const demandNoRain = predictBoundedDemand(
+      baselineNoRain + coefs.beta_1 * Math.log(simPrice),
+      pricingData,
+    );
     const rainAttr = simDemand - demandNoRain;
 
     // Weekend Attribution
     const baselineNoWeekend = baselineLog - (coefs.beta_weekend * simWeekend);
-    const demandNoWeekend = Math.max(0, Math.exp(baselineNoWeekend + coefs.beta_1 * Math.log(simPrice)) - 1.0);
+    const demandNoWeekend = predictBoundedDemand(
+      baselineNoWeekend + coefs.beta_1 * Math.log(simPrice),
+      pricingData,
+    );
     const weekendAttr = simDemand - demandNoWeekend;
 
     // Festival Attribution
     const baselineNoFestival = baselineLog - (coefs.beta_festival * simFestival);
-    const demandNoFestival = Math.max(0, Math.exp(baselineNoFestival + coefs.beta_1 * Math.log(simPrice)) - 1.0);
+    const demandNoFestival = predictBoundedDemand(
+      baselineNoFestival + coefs.beta_1 * Math.log(simPrice),
+      pricingData,
+    );
     const festivalAttr = simDemand - demandNoFestival;
 
     // Holiday Attribution
     const baselineNoHoliday = baselineLog - (coefs.beta_holiday * simHoliday);
-    const demandNoHoliday = Math.max(0, Math.exp(baselineNoHoliday + coefs.beta_1 * Math.log(simPrice)) - 1.0);
+    const demandNoHoliday = predictBoundedDemand(
+      baselineNoHoliday + coefs.beta_1 * Math.log(simPrice),
+      pricingData,
+    );
     const holidayAttr = simDemand - demandNoHoliday;
 
     attributions = [
-      { name: "My Price Impact", value: priceAttr, label: `${priceAttr > 0 ? '+' : ''}${priceAttr.toFixed(1)} units` },
-      { name: "Competitor Pricing", value: compAttr, label: `${compAttr > 0 ? '+' : ''}${compAttr.toFixed(1)} units` },
-      { name: "Promotion Lift", value: promoAttr, label: `${promoAttr > 0 ? '+' : ''}${promoAttr.toFixed(1)} units` },
-      { name: "Temperature Effect", value: tempAttr, label: `${tempAttr > 0 ? '+' : ''}${tempAttr.toFixed(1)} units` },
-      { name: "Weather (Rain) Impact", value: rainAttr, label: `${rainAttr > 0 ? '+' : ''}${rainAttr.toFixed(1)} units` },
-      { name: "Weekend Surge", value: weekendAttr, label: `${weekendAttr > 0 ? '+' : ''}${weekendAttr.toFixed(1)} units` },
-      { name: "Festival Surge", value: festivalAttr, label: `${festivalAttr > 0 ? '+' : ''}${festivalAttr.toFixed(1)} units` },
-      { name: "Holiday Surge", value: holidayAttr, label: `${holidayAttr > 0 ? '+' : ''}${holidayAttr.toFixed(1)} units` }
+      { name: "My Price Impact", value: priceAttr, label: `${priceAttr > 0 ? '+' : ''}${formatNumber(priceAttr, 1)} units` },
+      { name: "Competitor Pricing", value: compAttr, label: `${compAttr > 0 ? '+' : ''}${formatNumber(compAttr, 1)} units` },
+      { name: "Promotion Lift", value: promoAttr, label: `${promoAttr > 0 ? '+' : ''}${formatNumber(promoAttr, 1)} units` },
+      { name: "Temperature Effect", value: tempAttr, label: `${tempAttr > 0 ? '+' : ''}${formatNumber(tempAttr, 1)} units` },
+      { name: "Weather (Rain) Impact", value: rainAttr, label: `${rainAttr > 0 ? '+' : ''}${formatNumber(rainAttr, 1)} units` },
+      { name: "Weekend Surge", value: weekendAttr, label: `${weekendAttr > 0 ? '+' : ''}${formatNumber(weekendAttr, 1)} units` },
+      { name: "Festival Surge", value: festivalAttr, label: `${festivalAttr > 0 ? '+' : ''}${formatNumber(festivalAttr, 1)} units` },
+      { name: "Holiday Surge", value: holidayAttr, label: `${holidayAttr > 0 ? '+' : ''}${formatNumber(holidayAttr, 1)} units` }
     ];
   }
 
@@ -465,16 +511,16 @@ export default function PricingEngine() {
       const isOptimal = pricingData && data.price === pricingData.metrics.optimal_price;
       return (
         <div className="glass-panel-glow p-4 rounded-xl border border-indigo-500/30 text-sm">
-          <p className="font-bold text-slate-100 mb-2">Price Point: ₹{data.price.toFixed(2)}</p>
+          <p className="font-bold text-slate-100 mb-2">Price Point: ₹{formatNumber(data.price, 2)}</p>
           <div className="space-y-1">
             <p className="flex justify-between gap-6 text-slate-300">
-              Expected Profit: <span className="font-mono text-emerald-400 font-semibold">₹{data.predicted_profit.toFixed(2)}</span>
+              Expected Profit: <span className="font-mono text-emerald-400 font-semibold">₹{formatNumber(data.predicted_profit, 2)}</span>
             </p>
             <p className="flex justify-between gap-6 text-slate-300">
-              Expected Revenue: <span className="font-mono text-indigo-400 font-semibold">₹{data.predicted_revenue.toFixed(2)}</span>
+              Expected Revenue: <span className="font-mono text-indigo-400 font-semibold">₹{formatNumber(data.predicted_revenue, 2)}</span>
             </p>
             <p className="flex justify-between gap-6 text-slate-300">
-              Expected Demand: <span className="font-mono text-cyan-400 font-semibold">{data.predicted_demand.toFixed(1)} units</span>
+              Expected Demand: <span className="font-mono text-cyan-400 font-semibold">{formatNumber(data.predicted_demand, 1)} units</span>
             </p>
           </div>
           {isOptimal && (
@@ -489,7 +535,12 @@ export default function PricingEngine() {
   };
 
   return (
-    <div className="space-y-8 animate-fadeIn">
+    <div className="relative space-y-8 animate-fadeIn">
+      {pricingJobs.loading && pricingData && (
+        <div role="status" className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs text-indigo-800">
+          {pricingJobs.job?.stage || 'Optimization queued'} · {pricingJobs.job?.progress || 0}%
+        </div>
+      )}
       {/* Selector & Header */}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-[#F8FAFC] p-6 rounded-2xl border border-[#E2E8F0] shadow-sm">
         <div>
@@ -523,12 +574,36 @@ export default function PricingEngine() {
         </div>
       </div>
 
+      {isReadOnly && (
+        <div role="status" className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs leading-relaxed text-slate-700">
+          {currentUser?.role === 'VIEWER'
+            ? 'Read-Only Mode: Viewing latest optimization snapshot. Switch to Pricing Analyst or Dispatcher to run new simulations.'
+            : 'Read-Only Mode: Viewing the latest pricing optimization snapshot for this workspace.'}
+        </div>
+      )}
+
       {error && (
-        <div className="p-4 rounded-xl border border-red-500/20 bg-red-500/10 text-red-300 flex items-start gap-3">
-          <AlertCircle className="w-5 h-5 mt-0.5 flex-shrink-0" />
+        <div className={`p-4 rounded-xl flex items-start gap-3 ${isReadOnly ? 'border border-blue-200 bg-blue-50 text-slate-700' : 'border border-red-500/20 bg-red-500/10 text-red-300'}`}>
+          <AlertCircle className={`w-5 h-5 mt-0.5 flex-shrink-0 ${isReadOnly ? 'text-blue-600' : ''}`} />
           <div>
-            <p className="font-semibold text-sm">Failed to sync pricing metrics</p>
-            <p className="text-xs text-red-400 mt-0.5">{error}</p>
+            <p className="font-semibold text-sm">{isReadOnly ? 'Latest pricing snapshot unavailable' : 'Failed to sync pricing metrics'}</p>
+            <p className={`text-xs mt-0.5 ${isReadOnly ? 'text-slate-600' : 'text-red-400'}`}>{error}</p>
+          </div>
+        </div>
+      )}
+
+      {isReadOnly && snapshotMissing && !error && (
+        <div role="status" className="rounded-xl border border-blue-200 bg-blue-50 p-5 text-sm text-slate-700">
+          No pricing snapshot is available for this workspace yet. A Pricing Analyst can run the first optimization.
+        </div>
+      )}
+
+      {pricingData?.guardrail_audit?.guardrail_warning && (
+        <div role="status" className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-950">
+          <AlertCircle className="mt-0.5 h-5 w-5 flex-shrink-0 text-amber-600" />
+          <div>
+            <p className="text-sm font-semibold">Pricing guardrail conflict</p>
+            <p className="mt-0.5 text-xs text-amber-800">{pricingData.guardrail_audit.guardrail_warning}. The recommendation prioritizes the safety floor.</p>
           </div>
         </div>
       )}
@@ -536,7 +611,7 @@ export default function PricingEngine() {
       {loading && selectedSku ? (
         <div className="flex flex-col items-center justify-center h-80 space-y-4">
           <div className="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-violet-500"></div>
-          <p className="text-slate-400 text-sm animate-pulse">Running log-log regression for {selectedSku}...</p>
+          <p className="text-slate-400 text-sm animate-pulse">{isReadOnly ? `Loading latest optimization snapshot for ${selectedSku}…` : `Running log-log regression for ${selectedSku}...`}</p>
         </div>
       ) : (
         pricingData && (
@@ -555,20 +630,20 @@ export default function PricingEngine() {
                 </div>
                 <div className="space-y-1">
                   <p className="text-2xl font-bold font-mono tracking-tight text-slate-100">
-                    ₹{activeOptimalPrice.toFixed(2)}
+                    ₹{formatNumber(activeOptimalPrice, 2)}
                   </p>
                   <p className="text-slate-400 text-xs">
-                    Current: <span className="font-mono">₹{pricingData.metrics.current_price.toFixed(2)}</span> | Cost: <span className="font-mono text-rose-400">₹{pricingData.unit_cost.toFixed(2)}</span>
+                    Current: <span className="font-mono">₹{formatNumber(pricingData.metrics.current_price, 2)}</span> | Cost: <span className="font-mono text-rose-400">₹{formatNumber(pricingData.unit_cost, 2)}</span>
                   </p>
                 </div>
                 <div className="mt-4 flex items-center gap-1.5 text-xs font-semibold">
                   {activeOptimalPrice > pricingData.metrics.current_price ? (
                     <span className="text-emerald-400">
-                      +{((activeOptimalPrice - pricingData.metrics.current_price) / pricingData.metrics.current_price * 100).toFixed(1)}% price hike
+                      +{formatNumber((activeOptimalPrice - pricingData.metrics.current_price) / pricingData.metrics.current_price * 100, 1)}% price hike
                     </span>
                   ) : activeOptimalPrice < pricingData.metrics.current_price ? (
                     <span className="text-amber-400">
-                      {((activeOptimalPrice - pricingData.metrics.current_price) / pricingData.metrics.current_price * 100).toFixed(1)}% discount
+                      {formatNumber((activeOptimalPrice - pricingData.metrics.current_price) / pricingData.metrics.current_price * 100, 1)}% discount
                     </span>
                   ) : (
                     <span className="text-slate-400">Price is optimal</span>
@@ -591,7 +666,7 @@ export default function PricingEngine() {
                     +₹{activeProfitUplift.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}
                   </p>
                   <p className="text-slate-400 text-xs">
-                    Uplift percentage: <span className="font-mono text-emerald-300 font-medium">+{activeProfitUpliftPct.toFixed(2)}%</span>
+                    Uplift percentage: <span className="font-mono text-emerald-300 font-medium">+{formatNumber(activeProfitUpliftPct, 2)}%</span>
                   </p>
                 </div>
                 <div className="mt-4 text-xs text-slate-400">
@@ -610,10 +685,10 @@ export default function PricingEngine() {
                 </div>
                 <div className="space-y-1">
                   <p className="text-2xl font-bold font-mono tracking-tight text-violet-400">
-                    {pricingData.elasticity.toFixed(4)}
+                    {formatNumber(pricingData.elasticity, 4)}
                   </p>
                   <p className="text-slate-400 text-xs">
-                    R² Goodness of fit: <span className="font-mono font-medium text-violet-300">{(pricingData.r_squared * 100).toFixed(1)}%</span>
+                    R² Goodness of fit: <span className="font-mono font-medium text-violet-300">{formatNumber(pricingData.r_squared * 100, 1)}%</span>
                   </p>
                 </div>
                 <div className="mt-4 text-xs text-slate-400">
@@ -636,19 +711,37 @@ export default function PricingEngine() {
                 </div>
                 <div className="space-y-1">
                   <p className="text-2xl font-bold font-mono tracking-tight text-slate-100">
-                    {activeOptimalDemand.toFixed(1)} units
+                    {formatNumber(activeOptimalDemand, 1)} units
                   </p>
                   <p className="text-slate-400 text-xs">
-                    Current forecast: <span className="font-mono">{pricingData.metrics.current_predicted_demand.toFixed(1)} units</span>
+                    Current forecast: <span className="font-mono">{formatNumber(pricingData.metrics.current_predicted_demand, 1)} units</span>
                   </p>
                 </div>
                 <div className="mt-4 text-xs text-slate-400 flex items-center gap-1">
                   <span className={activeOptimalDemand > pricingData.metrics.current_predicted_demand ? "text-emerald-400 font-semibold" : "text-amber-400 font-semibold"}>
-                    {(activeOptimalDemand - pricingData.metrics.current_predicted_demand).toFixed(1)} units
+                    {formatNumber(activeOptimalDemand - pricingData.metrics.current_predicted_demand, 1)} units
                   </span>
                   <span>change in demand</span>
                 </div>
               </div>
+            </div>
+
+            {/* Per-SKU enterprise guardrail audit */}
+            <div className="glass-panel p-5 rounded-2xl border border-slate-700/70">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">Pricing Guardrail Audit</h3>
+                <span className="px-2 py-1 rounded-md bg-indigo-500/10 border border-indigo-500/20 text-[10px] font-mono text-indigo-300">
+                  {pricingData.guardrail_audit?.binding_constraint || 'UNCONSTRAINED'}
+                </span>
+              </div>
+              <table className="w-full text-xs">
+                <tbody>
+                  <tr className="border-t border-slate-800"><th className="py-2 text-left font-medium text-slate-400">Daily delta cap</th><td className="py-2 text-right font-mono text-slate-200">±{formatNumber((pricingData.guardrail_audit?.max_daily_delta || 0) * 100, 1)}%</td></tr>
+                  <tr className="border-t border-slate-800"><th className="py-2 text-left font-medium text-slate-400">MAP / margin floor</th><td className="py-2 text-right font-mono text-slate-200">₹{formatNumber(pricingData.guardrail_audit?.margin_floor, 2)}</td></tr>
+                  <tr className="border-t border-slate-800"><th className="py-2 text-left font-medium text-slate-400">Competitor ceiling</th><td className="py-2 text-right font-mono text-slate-200">{pricingData.guardrail_audit?.competitor_ceiling == null ? 'No competitor cap' : `₹${formatNumber(pricingData.guardrail_audit.competitor_ceiling, 2)}`}</td></tr>
+                  <tr className="border-t border-slate-800"><th className="py-2 text-left font-medium text-slate-400">Causal estimate</th><td className="py-2 text-right font-mono text-slate-200">{pricingData.estimation_method} · F={formatNumber(pricingData.first_stage_f_stat, 1)} · 95% CI [{formatNumber(pricingData.elasticity_ci_low, 3)}, {formatNumber(pricingData.elasticity_ci_high, 3)}]</td></tr>
+                </tbody>
+              </table>
             </div>
 
             {/* Sweep Curve Chart & Details Row */}
@@ -657,7 +750,7 @@ export default function PricingEngine() {
               {/* Curve Chart (2 cols) */}
               <div className="lg:col-span-2 glass-panel p-6 rounded-2xl flex flex-col justify-between">
                 <div>
-                  <div className="flex items-center justify-between mb-4">
+                  <div className="flex items-center mb-4">
                     <h3 className="text-lg font-bold text-slate-100 flex items-center gap-2">
                       <TrendingUp className="text-indigo-400 w-5 h-5" />
                       Profit & Revenue curves comparison
@@ -692,7 +785,7 @@ export default function PricingEngine() {
                       <XAxis 
                         dataKey="price" 
                         stroke="#64748b" 
-                        tickFormatter={(v) => `₹${v.toFixed(1)}`}
+                        tickFormatter={(v) => `₹${formatNumber(v, 1)}`}
                         dy={10}
                       />
                       <YAxis 
@@ -773,13 +866,16 @@ export default function PricingEngine() {
                       <FileText className="text-purple-400 w-5 h-5" />
                       Econometric OLS Fit
                     </h3>
-                    <button 
-                      onClick={() => setShowFormulaInfo(!showFormulaInfo)} 
-                      className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
-                      title="Show Econometric Formula"
-                    >
-                      <Info className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowFormulaInfo(!showFormulaInfo)}
+                        className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
+                        title="Show Econometric Formula"
+                      >
+                        <Info className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
 
                   {showFormulaInfo && (
@@ -812,18 +908,18 @@ export default function PricingEngine() {
                           </div>
                         </div>
                         <p className="text-sm font-bold font-mono text-slate-700 mt-0.5">
-                          {pricingData.coefs.beta_0.toFixed(3)}
+                          {formatNumber(pricingData.coefs.beta_0, 3)}
                         </p>
                       </div>
                       <div className="text-right text-[10px] text-slate-500 flex flex-col items-end gap-0.5">
                         <div className="group relative">
-                          <p className="cursor-help underline decoration-dotted decoration-slate-400">p-val: <span className="font-mono">{pricingData.stats.p_values.Intercept.toFixed(4)}</span></p>
+                          <p className="cursor-help underline decoration-dotted decoration-slate-400">p-val: <span className="font-mono">{formatNumber(pricingData.stats.p_values.Intercept, 4)}</span></p>
                           <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block bg-[#111827] text-white p-2.5 rounded-lg text-[10px] w-48 shadow-xl z-50 leading-relaxed font-sans font-normal">
                             Significance probability. Values &lt; 0.05 are statistically significant.
                           </div>
                         </div>
                         <div className="group relative">
-                          <p className="cursor-help underline decoration-dotted decoration-slate-400">t-stat: <span className="font-mono">{pricingData.stats.t_stats.Intercept.toFixed(2)}</span></p>
+                          <p className="cursor-help underline decoration-dotted decoration-slate-400">t-stat: <span className="font-mono">{formatNumber(pricingData.stats.t_stats.Intercept, 2)}</span></p>
                           <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block bg-[#111827] text-white p-2.5 rounded-lg text-[10px] w-48 shadow-xl z-50 leading-relaxed font-sans font-normal">
                             Distance from zero in standard deviations.
                           </div>
@@ -844,18 +940,18 @@ export default function PricingEngine() {
                           </div>
                         </div>
                         <p className="text-sm font-bold font-mono text-[#4F46E5] mt-0.5">
-                          {pricingData.coefs.beta_1.toFixed(3)}
+                          {formatNumber(pricingData.coefs.beta_1, 3)}
                         </p>
                       </div>
                       <div className="text-right text-[10px] text-slate-500 flex flex-col items-end gap-0.5">
                         <div className="group relative">
-                          <p className="cursor-help underline decoration-dotted decoration-slate-400">p-val: <span className={`font-mono ${pricingData.stats.p_values.Price < 0.05 ? 'text-emerald-600 font-semibold' : ''}`}>{pricingData.stats.p_values.Price.toFixed(4)}</span></p>
+                          <p className="cursor-help underline decoration-dotted decoration-slate-400">p-val: <span className={`font-mono ${pricingData.stats.p_values.Price < 0.05 ? 'text-emerald-600 font-semibold' : ''}`}>{formatNumber(pricingData.stats.p_values.Price, 4)}</span></p>
                           <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block bg-[#111827] text-white p-2.5 rounded-lg text-[10px] w-48 shadow-xl z-50 leading-relaxed font-sans font-normal">
                             Significance index. Here p &lt; 0.05, confirming price is a strong causal driver.
                           </div>
                         </div>
                         <div className="group relative">
-                          <p className="cursor-help underline decoration-dotted decoration-slate-400">t-stat: <span className="font-mono font-semibold text-[#4F46E5]">{pricingData.stats.t_stats.Price.toFixed(2)}</span></p>
+                          <p className="cursor-help underline decoration-dotted decoration-slate-400">t-stat: <span className="font-mono font-semibold text-[#4F46E5]">{formatNumber(pricingData.stats.t_stats.Price, 2)}</span></p>
                           <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block bg-[#111827] text-white p-2.5 rounded-lg text-[10px] w-48 shadow-xl z-50 leading-relaxed font-sans font-normal">
                             A strong negative t-stat indicates highly robust evidence of elasticity.
                           </div>
@@ -876,18 +972,18 @@ export default function PricingEngine() {
                           </div>
                         </div>
                         <p className="text-sm font-bold font-mono text-slate-700 mt-0.5">
-                          {pricingData.coefs.beta_2.toFixed(3)}
+                          {formatNumber(pricingData.coefs.beta_2, 3)}
                         </p>
                       </div>
                       <div className="text-right text-[10px] text-slate-500 flex flex-col items-end gap-0.5">
                         <div className="group relative">
-                          <p className="cursor-help underline decoration-dotted decoration-slate-400">p-val: <span className="font-mono">{pricingData.stats.p_values.Competitor_Price.toFixed(4)}</span></p>
+                          <p className="cursor-help underline decoration-dotted decoration-slate-400">p-val: <span className="font-mono">{formatNumber(pricingData.stats.p_values.Competitor_Price, 4)}</span></p>
                           <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block bg-[#111827] text-white p-2.5 rounded-lg text-[10px] w-48 shadow-xl z-50 leading-relaxed font-sans font-normal">
                             Competitor price p-value significance score.
                           </div>
                         </div>
                         <div className="group relative">
-                          <p className="cursor-help underline decoration-dotted decoration-slate-400">t-stat: <span className="font-mono">{pricingData.stats.t_stats.Competitor_Price.toFixed(2)}</span></p>
+                          <p className="cursor-help underline decoration-dotted decoration-slate-400">t-stat: <span className="font-mono">{formatNumber(pricingData.stats.t_stats.Competitor_Price, 2)}</span></p>
                           <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block bg-[#111827] text-white p-2.5 rounded-lg text-[10px] w-48 shadow-xl z-50 leading-relaxed font-sans font-normal">
                             Measures standard deviations of competitor price impact from null effect.
                           </div>
@@ -908,18 +1004,18 @@ export default function PricingEngine() {
                           </div>
                         </div>
                         <p className="text-sm font-bold font-mono text-slate-700 mt-0.5">
-                          {pricingData.coefs.beta_3.toFixed(3)}
+                          {formatNumber(pricingData.coefs.beta_3, 3)}
                         </p>
                       </div>
                       <div className="text-right text-[10px] text-slate-500 flex flex-col items-end gap-0.5">
                         <div className="group relative">
-                          <p className="cursor-help underline decoration-dotted decoration-slate-400">p-val: <span className="font-mono">{pricingData.stats.p_values.Promotion_Active.toFixed(4)}</span></p>
+                          <p className="cursor-help underline decoration-dotted decoration-slate-400">p-val: <span className="font-mono">{formatNumber(pricingData.stats.p_values.Promotion_Active, 4)}</span></p>
                           <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block bg-[#111827] text-white p-2.5 rounded-lg text-[10px] w-48 shadow-xl z-50 leading-relaxed font-sans font-normal">
                             Significance probability of campaign promos.
                           </div>
                         </div>
                         <div className="group relative">
-                          <p className="cursor-help underline decoration-dotted decoration-slate-400">t-stat: <span className="font-mono">{pricingData.stats.t_stats.Promotion_Active.toFixed(2)}</span></p>
+                          <p className="cursor-help underline decoration-dotted decoration-slate-400">t-stat: <span className="font-mono">{formatNumber(pricingData.stats.t_stats.Promotion_Active, 2)}</span></p>
                           <div className="absolute bottom-full right-0 mb-1.5 hidden group-hover:block bg-[#111827] text-white p-2.5 rounded-lg text-[10px] w-48 shadow-xl z-50 leading-relaxed font-sans font-normal">
                             Measures lift significance from a zero promo control base.
                           </div>
@@ -931,9 +1027,9 @@ export default function PricingEngine() {
 
                 <div className="mt-4 border-t border-[#C0C0C0] pt-3 flex items-center justify-between text-xs text-slate-500 font-semibold font-mono">
                   <div className="group relative cursor-help">
-                    <span className="underline decoration-dotted decoration-slate-400">R-Squared: <b>{(pricingData.r_squared * 100).toFixed(1)}%</b></span>
+                    <span className="underline decoration-dotted decoration-slate-400">R-Squared: <b>{formatNumber(pricingData.r_squared * 100, 1)}%</b></span>
                     <div className="absolute bottom-full left-0 mb-1.5 hidden group-hover:block bg-[#111827] text-white p-2.5 rounded-lg text-[10px] w-64 shadow-xl z-50 leading-relaxed font-sans font-normal">
-                      Coefficient of determination. {(pricingData.r_squared * 100).toFixed(1)}% of price demand variance is explained by OLS variables.
+                      Coefficient of determination. {formatNumber(pricingData.r_squared * 100, 1)}% of price demand variance is explained by OLS variables.
                     </div>
                   </div>
                   <span>Obs count: <b>N = 1800</b></span>
@@ -945,6 +1041,7 @@ export default function PricingEngine() {
             <div className="space-y-6">
               
               {/* Sliders and Outcome Block */}
+              <fieldset disabled={isReadOnly} className="contents">
               <div className="glass-panel p-6 rounded-2xl relative overflow-hidden border border-indigo-500/10">
                 <div className="absolute top-0 left-0 right-0 h-0.5 bg-gradient-to-r from-indigo-500 via-purple-500 to-emerald-500" />
                 
@@ -987,21 +1084,21 @@ export default function PricingEngine() {
                     <div className="space-y-2">
                       <div className="flex justify-between text-xs font-medium">
                         <span className="text-[#4F46E5] font-bold">My Unit Price</span>
-                        <span className="text-slate-100 font-mono font-bold">₹{simPrice.toFixed(2)}</span>
+                        <span className="text-slate-100 font-mono font-bold">₹{formatNumber(simPrice, 2)}</span>
                       </div>
                       <input 
                         type="range"
-                        min={(pricingData.metrics.current_price * 0.4).toFixed(2)}
-                        max={(pricingData.metrics.current_price * 1.6).toFixed(2)}
+                        min={formatNumber(pricingData.metrics.current_price * 0.4, 2)}
+                        max={formatNumber(pricingData.metrics.current_price * 1.6, 2)}
                         step="0.05"
                         value={simPrice}
                         onChange={(e) => setSimPrice(parseFloat(e.target.value))}
                         className="w-full h-1.5 bg-[#E2E8F0] rounded-lg cursor-pointer appearance-none outline-none"
                       />
                       <div className="flex justify-between text-[10px] text-[#64748B] font-semibold">
-                        <span>Min: ₹{(pricingData.metrics.current_price * 0.4).toFixed(1)}</span>
-                        <span>Base: ₹{(pricingData.metrics.current_price).toFixed(2)}</span>
-                        <span>Max: ₹{(pricingData.metrics.current_price * 1.6).toFixed(1)}</span>
+                        <span>Min: ₹{formatNumber(pricingData.metrics.current_price * 0.4, 1)}</span>
+                        <span>Base: ₹{formatNumber(pricingData.metrics.current_price, 2)}</span>
+                        <span>Max: ₹{formatNumber(pricingData.metrics.current_price * 1.6, 1)}</span>
                       </div>
                     </div>
 
@@ -1009,21 +1106,21 @@ export default function PricingEngine() {
                     <div className="space-y-2">
                       <div className="flex justify-between text-xs font-medium">
                         <span className="text-[#A855F7] font-bold">Competitor Price</span>
-                        <span className="text-slate-100 font-mono font-bold">₹{simCompPrice.toFixed(2)}</span>
+                        <span className="text-slate-100 font-mono font-bold">₹{formatNumber(simCompPrice, 2)}</span>
                       </div>
                       <input 
                         type="range"
-                        min={(pricingData.baselines.mean_comp_price * 0.4).toFixed(2)}
-                        max={(pricingData.baselines.mean_comp_price * 1.6).toFixed(2)}
+                        min={formatNumber(pricingData.baselines.mean_comp_price * 0.4, 2)}
+                        max={formatNumber(pricingData.baselines.mean_comp_price * 1.6, 2)}
                         step="0.05"
                         value={simCompPrice}
                         onChange={(e) => setSimCompPrice(parseFloat(e.target.value))}
                         className="w-full h-1.5 bg-[#E2E8F0] rounded-lg cursor-pointer appearance-none outline-none competitor-range"
                       />
                       <div className="flex justify-between text-[10px] text-[#64748B] font-semibold">
-                        <span>Min: ₹{(pricingData.baselines.mean_comp_price * 0.4).toFixed(1)}</span>
-                        <span>Mean: ₹{(pricingData.baselines.mean_comp_price).toFixed(2)}</span>
-                        <span>Max: ₹{(pricingData.baselines.mean_comp_price * 1.6).toFixed(1)}</span>
+                        <span>Min: ₹{formatNumber(pricingData.baselines.mean_comp_price * 0.4, 1)}</span>
+                        <span>Mean: ₹{formatNumber(pricingData.baselines.mean_comp_price, 2)}</span>
+                        <span>Max: ₹{formatNumber(pricingData.baselines.mean_comp_price * 1.6, 1)}</span>
                       </div>
                     </div>
 
@@ -1031,7 +1128,7 @@ export default function PricingEngine() {
                     <div className="space-y-2">
                       <div className="flex justify-between text-xs font-medium">
                         <span className="text-[#F59E0B] font-bold">Local Temperature</span>
-                        <span className="text-slate-100 font-mono font-bold">{simTemp.toFixed(1)}°C</span>
+                        <span className="text-slate-100 font-mono font-bold">{formatNumber(simTemp, 1)}°C</span>
                       </div>
                       <input 
                         type="range"
@@ -1044,7 +1141,7 @@ export default function PricingEngine() {
                       />
                       <div className="flex justify-between text-[10px] text-slate-500">
                         <span>Cool (15°C)</span>
-                        <span>Mean: {pricingData.baselines.mean_temp.toFixed(1)}°C</span>
+                        <span>Mean: {formatNumber(pricingData.baselines.mean_temp, 1)}°C</span>
                         <span>Hot (45°C)</span>
                       </div>
                     </div>
@@ -1189,7 +1286,7 @@ export default function PricingEngine() {
                       {/* Simulated Demand */}
                       <div className="flex items-center justify-between border-b border-slate-900 pb-2">
                         <span className="text-xs text-slate-400 font-semibold">Predicted Demand:</span>
-                        <span className="text-sm font-bold font-mono text-[#0F172A]">{simDemand.toFixed(1)} units</span>
+                        <span className="text-sm font-bold font-mono text-[#0F172A]">{formatNumber(simDemand, 1)} units</span>
                       </div>
 
                       {/* Actual Sales */}
@@ -1201,13 +1298,13 @@ export default function PricingEngine() {
                       {/* Simulated Revenue */}
                       <div className="flex items-center justify-between border-b border-slate-900 pb-2">
                         <span className="text-xs text-slate-400 font-semibold">Gross Revenue:</span>
-                        <span className="text-sm font-bold font-mono text-[#0F172A]">₹{simRevenue.toFixed(2)}</span>
+                        <span className="text-sm font-bold font-mono text-[#0F172A]">₹{formatNumber(simRevenue, 2)}</span>
                       </div>
 
                       {/* Simulated Net Profit */}
                       <div className="flex items-center justify-between border-b border-slate-900 pb-2 bg-emerald-500/5 px-2 py-1 rounded">
                         <span className="text-xs text-emerald-400 font-bold">Expected Net Profit:</span>
-                        <span className="text-sm font-bold font-mono text-emerald-400">₹{simProfit.toFixed(2)}</span>
+                        <span className="text-sm font-bold font-mono text-emerald-400">₹{formatNumber(simProfit, 2)}</span>
                       </div>
 
                       {/* Inventory Awareness Status alert */}
@@ -1219,7 +1316,7 @@ export default function PricingEngine() {
                               Stockout Shortage Warning
                             </p>
                             <p className="leading-snug text-[#334155]">
-                              Demand ({simDemand.toFixed(0)} units) exceeds stock ({simInventory}). Consider raising the price to harvest higher margins.
+                              Demand ({formatNumber(simDemand, 0)} units) exceeds stock ({simInventory}). Consider raising the price to harvest higher margins.
                             </p>
                           </div>
                         ) : simInventory > simDemand ? (
@@ -1229,7 +1326,7 @@ export default function PricingEngine() {
                               Overstock Penalty Applied
                             </p>
                             <p className="leading-snug text-[#334155]">
-                              Holding penalty of <b>₹{((simInventory - simDemand) * simCost * 0.2).toFixed(2)}</b> applied for {Math.round(simInventory - simDemand)} unsold units. Recommend discounting price or activating promo.
+                              Holding penalty of <b>₹{formatNumber((simInventory - simDemand) * simCost * 0.2, 2)}</b> applied for {Math.round(simInventory - simDemand)} unsold units. Recommend discounting price or activating promo.
                             </p>
                           </div>
                         ) : (
@@ -1247,7 +1344,7 @@ export default function PricingEngine() {
 
                       <div className="pt-2">
                         <p className="text-[10px] text-[#334155] leading-relaxed text-center font-medium">
-                          Elasticity: <span className="text-[#4F46E5] font-bold font-mono">{pricingData.elasticity}</span> | Cost: <span className="font-mono text-[#E11D48]">₹{simCost.toFixed(2)}</span>
+                          Elasticity: <span className="text-[#4F46E5] font-bold font-mono">{pricingData.elasticity}</span> | Cost: <span className="font-mono text-[#E11D48]">₹{formatNumber(simCost, 2)}</span>
                         </p>
                       </div>
                     </div>
@@ -1259,6 +1356,7 @@ export default function PricingEngine() {
                   </div>
                 </div>
               </div>
+              </fieldset>
 
               {/* EXPLAINABLE AI (XAI) PANEL */}
               {showXaiPanel && (

@@ -1,5 +1,73 @@
 import requests
-from backend.config import GROQ_API_KEY
+
+from backend.config import GROQ_API_KEY, settings
+
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+PRIMARY_MODEL = settings.groq_model
+FALLBACK_MODEL = settings.groq_fallback_model
+
+
+def _analytical_fallback(
+    *,
+    price: float,
+    comp_price: float,
+    predicted_demand: float,
+    predicted_profit: float,
+    elasticity: float,
+    unit_cost: float,
+    inventory: int,
+) -> str:
+    stock = max(int(inventory), 1)
+    demand_ratio = predicted_demand / stock
+    margin_pct = (price - unit_cost) / price * 100 if price > 0 else 0.0
+    competitor_gap_pct = (price - comp_price) / comp_price * 100 if comp_price > 0 else 0.0
+    if demand_ratio >= 1:
+        demand_note = f"Forecast demand ({predicted_demand:.0f}) reaches or exceeds stock ({stock}); availability is the main sales limit."
+        recommendation = (
+            "Protect availability and test a modest price increase within the approved guardrails."
+        )
+    elif demand_ratio < 0.65:
+        demand_note = f"Forecast demand uses about {max(0.0, demand_ratio) * 100:.0f}% of available stock, leaving inventory exposure."
+        recommendation = "Test a targeted promotion or a small price reduction, while preserving the margin floor."
+    else:
+        demand_note = f"Forecast demand is about {demand_ratio * 100:.0f}% of available stock, leaving a moderate buffer."
+        recommendation = (
+            "Maintain the current price and review sell-through before changing the offer."
+        )
+    if predicted_profit < 0:
+        recommendation = "Review price and cost assumptions before expanding promotions; forecast profit is negative."
+    return (
+        f"**Causal drivers**: Price elasticity is {elasticity:.2f}; forecast margin is {margin_pct:.1f}% and "
+        f"price is {competitor_gap_pct:+.1f}% versus the competitor. {demand_note} "
+        f"Forecast net profit is ₹{predicted_profit:,.2f}.\n\n"
+        f"**Operational recommendation**: {recommendation}"
+    )
+
+
+def _request_model(model: str, headers: dict[str, str], prompt: str) -> str:
+    response = requests.post(
+        GROQ_URL,
+        headers=headers,
+        json={
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are an executive retail pricing strategist. Be concise, evidence-led, and do not invent data.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.2,
+            "max_tokens": 250,
+        },
+        timeout=10.0,
+    )
+    response.raise_for_status()
+    content = response.json()["choices"][0]["message"]["content"]
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Groq returned an empty assistant response")
+    return content.strip()
+
 
 def explain_pricing(
     sku_id: str,
@@ -17,18 +85,12 @@ def explain_pricing(
     predicted_profit: float,
     elasticity: float,
     unit_cost: float,
-    inventory: int
+    inventory: int,
 ) -> str:
     """
-    Calls Groq Llama 3 to explain current What-If simulation parameters,
+    Calls Groq for an executive explanation, with a deterministic local fallback,
     inventory levels, economic conditions, and predictions.
     """
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json"
-    }
-
     prompt = (
         f"You are a Senior Pricing Strategy Consultant advising a retail operations manager. "
         f"Analyze these simulation details for SKU: {sku_id}:\n"
@@ -46,25 +108,29 @@ def explain_pricing(
         f"- Gross Revenue: ₹{predicted_revenue:.2f}\n"
         f"- Expected Net Profit (reflecting stock caps & 20% unit holding penalties for unsold stock): ₹{predicted_profit:.2f}\n"
         f"- SKU Price Elasticity: {elasticity:.4f}\n\n"
-        f"Provide a concise, professional analysis (under 130 words) structured in 2 short bullet points:\n"
-        f"1. **Causal Drivers**: Explain why this demand/profit outcome occurred, explicitly commenting on how the inventory level relative to predicted demand affected the profit (e.g. stockout lost revenue, or overstock holding penalty).\n"
-        f"2. **Operational recommendation**: Actionable advice on price adjustments (raise price for stockouts, lower for overstocks) or promotional triggers."
+        f"Provide an executive analysis under 100 words in exactly two short sections: "
+        f"**Causal drivers** and **Operational recommendation**. State the demand-versus-stock "
+        f"position and profit implications. Recommend only measured price or promotion actions."
     )
 
-    payload = {
-        "model": "llama-3.3-70b-versatile",
-        "messages": [
-            {"role": "system", "content": "You are a professional retail and pricing analytics advisor. Keep answers concise, formal, and analytical."},
-            {"role": "user", "content": prompt}
-        ],
-        "temperature": 0.2,
-        "max_tokens": 250
-    }
+    def fallback() -> str:
+        return _analytical_fallback(
+            price=price,
+            comp_price=comp_price,
+            predicted_demand=predicted_demand,
+            predicted_profit=predicted_profit,
+            elasticity=elasticity,
+            unit_cost=unit_cost,
+            inventory=inventory,
+        )
 
-    try:
-        response = requests.post(url, headers=headers, json=payload, timeout=10.0)
-        response.raise_for_status()
-        data = response.json()
-        return data["choices"][0]["message"]["content"]
-    except Exception as e:
-        return f"Failed to retrieve AI insights from Groq: {str(e)}"
+    if not GROQ_API_KEY.strip():
+        return fallback()
+
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
+    for model in (PRIMARY_MODEL, FALLBACK_MODEL):
+        try:
+            return _request_model(model, headers, prompt)
+        except (requests.RequestException, KeyError, TypeError, ValueError):
+            continue
+    return fallback()
