@@ -23,4 +23,4 @@ COPY --chown=urban:urban alembic.ini ./alembic.ini
 USER 10001:10001
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/metrics', timeout=3)" || exit 1
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["/bin/sh", "-c", "celery -A app.worker worker --loglevel=info --concurrency=2 & exec uvicorn backend.main:app --host 0.0.0.0 --port 8000"]
