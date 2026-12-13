@@ -3,7 +3,26 @@ import { apiFetch, readApiResponse } from '../api/client';
 
 const TERMINAL = new Set(['SUCCESS', 'FAILURE', 'REVOKED']);
 
-export default function useJobPoller({ pollIntervalMs = 1000, timeoutMs = 210000, maxNetworkRetries = 3 } = {}) {
+function delay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Job polling stopped', 'AbortError'));
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Job polling stopped', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export default function useJobPoller({ pollIntervalMs = 2000, timeoutMs = 210000, maxNetworkRetries = 3 } = {}) {
   const [job, setJob] = useState(null);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
@@ -37,24 +56,25 @@ export default function useJobPoller({ pollIntervalMs = 1000, timeoutMs = 210000
       if (!response.ok) throw new Error(submitted.detail || 'Could not start optimization job');
       const startedAt = Date.now();
       let retries = 0;
+      let waitBeforeNextPoll = true;
       while (Date.now() - startedAt < timeoutMs) {
-        await new Promise((resolve, reject) => {
-          const timer = setTimeout(resolve, pollIntervalMs);
-          controller.signal.addEventListener('abort', () => {
-            clearTimeout(timer);
-            reject(new DOMException('Job polling stopped', 'AbortError'));
-          }, { once: true });
-        });
+        if (waitBeforeNextPoll) await delay(pollIntervalMs, controller.signal);
+        waitBeforeNextPoll = true;
         let statusResponse;
         try {
           statusResponse = await apiFetch(`/api/jobs/${submitted.job_id}`, { signal: controller.signal });
+          if (statusResponse.status === 429) {
+            await delay(3000, controller.signal);
+            waitBeforeNextPoll = false;
+            continue;
+          }
           if (!statusResponse.ok) throw new Error(`Job status request failed (${statusResponse.status})`);
           retries = 0;
         } catch (fetchError) {
           if (fetchError.name === 'AbortError') throw fetchError;
           retries += 1;
           if (retries > maxNetworkRetries) throw fetchError;
-          await new Promise(resolve => setTimeout(resolve, 500 * (2 ** (retries - 1))));
+          await delay(500 * (2 ** (retries - 1)), controller.signal);
           continue;
         }
         const current = await readApiResponse(statusResponse);

@@ -288,7 +288,7 @@ async def trigger_retrain(
 
 
 @app.get("/api/jobs/{job_id}")
-@limiter.limit("60/minute")
+@limiter.limit("120/minute")
 async def get_job(
     request: Request, response: Response, job_id: UUID, user: User = Depends(get_current_user)
 ):

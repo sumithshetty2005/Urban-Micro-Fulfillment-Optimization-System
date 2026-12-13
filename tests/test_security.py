@@ -13,6 +13,7 @@ from limits.strategies import FixedWindowRateLimiter
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.database.models import UserRole
+from backend import main as backend_main
 from backend.main import app
 from backend.routers import auth as auth_router
 from backend.security import get_current_user, limiter
@@ -44,6 +45,41 @@ def test_protected_read_requires_authentication(client):
     response = client.get("/api/skus")
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_job_status_allows_120_polls_per_minute(client, monkeypatch):
+    job_id = uuid4()
+    job = SimpleNamespace(
+        id=str(job_id),
+        status="PENDING",
+        progress=0,
+        stage="Queued",
+        job_metadata={},
+        result=None,
+        error=None,
+        created_at=None,
+        updated_at=None,
+    )
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def scalar(self, _query):
+            return job
+
+    monkeypatch.setattr(backend_main, "SessionLocal", FakeSession)
+    app.dependency_overrides[get_current_user] = lambda: principal(UserRole.ADMIN)
+    path = f"/api/jobs/{job_id}"
+
+    for _ in range(120):
+        response = client.get(path)
+        assert response.status_code == 200
+
+    assert client.get(path).status_code == 429
 
 
 def test_login_returns_jwt_with_rate_limiting_enabled(client, monkeypatch):
