@@ -56,6 +56,7 @@ export default function useJobPoller({ pollIntervalMs = 2000, timeoutMs = 210000
       if (!response.ok) throw new Error(submitted.detail || 'Could not start optimization job');
       const startedAt = Date.now();
       let retries = 0;
+      let transientRetries = 0;
       let waitBeforeNextPoll = true;
       while (Date.now() - startedAt < timeoutMs) {
         if (waitBeforeNextPoll) await delay(pollIntervalMs, controller.signal);
@@ -63,13 +64,6 @@ export default function useJobPoller({ pollIntervalMs = 2000, timeoutMs = 210000
         let statusResponse;
         try {
           statusResponse = await apiFetch(`/api/jobs/${submitted.job_id}`, { signal: controller.signal });
-          if (statusResponse.status === 429) {
-            await delay(3000, controller.signal);
-            waitBeforeNextPoll = false;
-            continue;
-          }
-          if (!statusResponse.ok) throw new Error(`Job status request failed (${statusResponse.status})`);
-          retries = 0;
         } catch (fetchError) {
           if (fetchError.name === 'AbortError') throw fetchError;
           retries += 1;
@@ -77,6 +71,29 @@ export default function useJobPoller({ pollIntervalMs = 2000, timeoutMs = 210000
           await delay(500 * (2 ** (retries - 1)), controller.signal);
           continue;
         }
+        if (statusResponse.status === 429) {
+          await delay(3000, controller.signal);
+          waitBeforeNextPoll = false;
+          continue;
+        }
+        if ([502, 503, 504].includes(statusResponse.status)) {
+          if (transientRetries >= 5) {
+            throw new Error(`Job status request failed (${statusResponse.status}) after 5 retries`);
+          }
+          transientRetries += 1;
+          await delay(3000, controller.signal);
+          waitBeforeNextPoll = false;
+          continue;
+        }
+        if (!statusResponse.ok) {
+          const statusError = new Error(`Job status request failed (${statusResponse.status})`);
+          retries += 1;
+          if (retries > maxNetworkRetries) throw statusError;
+          await delay(500 * (2 ** (retries - 1)), controller.signal);
+          continue;
+        }
+        retries = 0;
+        transientRetries = 0;
         const current = await readApiResponse(statusResponse);
         setJob(current);
         if (TERMINAL.has(current.status)) {
