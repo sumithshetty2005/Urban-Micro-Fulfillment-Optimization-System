@@ -72,10 +72,13 @@ def test_concurrent_upload_is_idempotent():
 
     async def count_rows():
         await engine.dispose()
-        async with SessionLocal() as session:
-            return await session.scalar(
-                select(func.count()).select_from(Transaction).where(Transaction.sku_id == sku)
-            )
+        try:
+            async with SessionLocal() as session:
+                return await session.scalar(
+                    select(func.count()).select_from(Transaction).where(Transaction.sku_id == sku)
+                )
+        finally:
+            await engine.dispose()
 
     assert asyncio.run(count_rows()) == 1
 
@@ -84,27 +87,31 @@ def test_delivery_spatial_query_uses_postgis():
     order = f"SPATIAL_{uuid.uuid4().hex}"
 
     async def query():
-        async with SessionLocal() as session:
-            await session.execute(
-                text(
-                    "INSERT INTO deliveries (order_id, customer_location, weight_kg, status, tenant_id) VALUES (:id, ST_SetSRID(ST_MakePoint(73.0297, 19.0330),4326)::geography, 1, 'PENDING', 'default')"
-                ),
-                {"id": order},
-            )
-            await session.commit()
-            return await session.scalar(
-                select(func.count())
-                .select_from(Delivery)
-                .where(
-                    Delivery.order_id == order,
-                    func.ST_DWithin(
-                        Delivery.customer_location,
-                        func.ST_SetSRID(func.ST_MakePoint(73.0297, 19.0330), 4326).cast(
-                            Delivery.customer_location.type
-                        ),
-                        1000,
+        await engine.dispose()
+        try:
+            async with SessionLocal() as session:
+                await session.execute(
+                    text(
+                        "INSERT INTO deliveries (order_id, customer_location, weight_kg, status, tenant_id) VALUES (:id, ST_SetSRID(ST_MakePoint(73.0297, 19.0330),4326)::geography, 1, 'PENDING', 'default')"
                     ),
+                    {"id": order},
                 )
-            )
+                await session.commit()
+                return await session.scalar(
+                    select(func.count())
+                    .select_from(Delivery)
+                    .where(
+                        Delivery.order_id == order,
+                        func.ST_DWithin(
+                            Delivery.customer_location,
+                            func.ST_SetSRID(func.ST_MakePoint(73.0297, 19.0330), 4326).cast(
+                                Delivery.customer_location.type
+                            ),
+                            1000,
+                        ),
+                    )
+                )
+        finally:
+            await engine.dispose()
 
     assert asyncio.run(query()) == 1

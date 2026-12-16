@@ -1146,7 +1146,7 @@ export default function RoutingModule({ onDriversChange, onOrdersChange, current
                       </div>
 
                       {/* Stats Grid */}
-                      <div className="grid grid-cols-2 gap-2 mt-3 bg-slate-900/50 p-2 rounded-lg border border-slate-850 text-[10px] font-semibold">
+                      <div className="grid grid-cols-2 gap-2 mt-3 bg-[#FBF6F5] p-2 rounded-lg border border-[#EFE6E4] text-[10px] font-semibold">
                         <div>
                           <p className="text-slate-400">Distance</p>
                           <p className="font-bold text-slate-200 mt-0.5 font-mono">{route.total_distance_km.toFixed(1)} km</p>
@@ -1159,7 +1159,7 @@ export default function RoutingModule({ onDriversChange, onOrdersChange, current
 
                       {/* Route Financials */}
                       {route.financials && (
-                        <div className="mt-2.5 bg-slate-950/40 p-2.5 rounded-lg border border-slate-900 text-[10px] font-medium space-y-1">
+                        <div className="mt-2.5 bg-[#FBF6F5] p-2.5 rounded-lg border border-[#EFE6E4] text-[10px] font-medium space-y-1">
                           <div className="flex justify-between text-slate-400">
                             <span>Salary (Fixed):</span>
                             <span className="font-bold text-slate-300 font-mono">₹{route.financials.driver_salary.toFixed(2)}</span>
