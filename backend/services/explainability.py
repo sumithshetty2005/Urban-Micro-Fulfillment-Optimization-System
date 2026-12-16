@@ -1,3 +1,5 @@
+import json
+
 import requests
 
 from backend.config import GROQ_API_KEY, settings
@@ -16,6 +18,7 @@ def _analytical_fallback(
     elasticity: float,
     unit_cost: float,
     inventory: int,
+    user_question: str | None,
 ) -> str:
     stock = max(int(inventory), 1)
     demand_ratio = predicted_demand / stock
@@ -36,10 +39,17 @@ def _analytical_fallback(
         )
     if predicted_profit < 0:
         recommendation = "Review price and cost assumptions before expanding promotions; forecast profit is negative."
+    question_note = ""
+    if user_question and user_question.strip():
+        question_note = (
+            f' Your question was: "{user_question.strip()}". At the submitted settings, '
+            f"forecast demand is {predicted_demand:.1f} units against {stock} units of inventory "
+            f"and forecast margin is {margin_pct:.1f}%; no alternative settings were simulated."
+        )
     return (
         f"**Causal drivers**: Price elasticity is {elasticity:.2f}; forecast margin is {margin_pct:.1f}% and "
         f"price is {competitor_gap_pct:+.1f}% versus the competitor. {demand_note} "
-        f"Forecast net profit is ₹{predicted_profit:,.2f}.\n\n"
+        f"Forecast net profit is ₹{predicted_profit:,.2f}.{question_note}\n\n"
         f"**Operational recommendation**: {recommendation}"
     )
 
@@ -53,7 +63,17 @@ def _request_model(model: str, headers: dict[str, str], prompt: str) -> str:
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are an executive retail pricing strategist. Be concise, evidence-led, and do not invent data.",
+                    "content": (
+                        "You are an executive retail pricing strategist. Be concise and evidence-led. "
+                        "For hypothetical what-if changes that differ from current simulator settings, "
+                        "estimate directional unit-demand impact instead of saying no forecast exists. "
+                        "Use the log-log approximation D_new = D_current * exp(beta_price * ln(P_new/P_current) "
+                        "+ beta_comp * ln(C_new/C_current)); read beta_price from beta_1 or the price-elasticity "
+                        "field and beta_comp from beta_2 in the supplied OLS coefficients. Hold unspecified "
+                        "inputs constant. Estimate profit using inventory-capped sales, unit cost, and the "
+                        "20% unsold-stock holding penalty. Label hypothetical results as directional estimates, "
+                        "not a newly optimized forecast, and respect guardrails. Never invent missing coefficients."
+                    ),
                 },
                 {"role": "user", "content": prompt},
             ],
@@ -86,6 +106,8 @@ def explain_pricing(
     elasticity: float,
     unit_cost: float,
     inventory: int,
+    user_question: str | None = None,
+    simulation_context: dict | None = None,
 ) -> str:
     """
     Calls Groq for an executive explanation, with a deterministic local fallback,
@@ -108,6 +130,20 @@ def explain_pricing(
         f"- Gross Revenue: ₹{predicted_revenue:.2f}\n"
         f"- Expected Net Profit (reflecting stock caps & 20% unit holding penalties for unsold stock): ₹{predicted_profit:.2f}\n"
         f"- SKU Price Elasticity: {elasticity:.4f}\n\n"
+        f"Additional fitted-model and guardrail context:\n"
+        f"{json.dumps(simulation_context or {}, ensure_ascii=False, default=str)}\n\n"
+        f"User's custom question or constraint: "
+        f"{user_question.strip() if user_question and user_question.strip() else 'No custom question supplied.'}\n"
+        f"Directly address the custom question using the supplied simulation values. For hypothetical "
+        f"changes not currently represented by the sliders, estimate directional demand with the supplied "
+        f"OLS elasticities and the current predicted demand: D_new = D_current * exp(beta_price * "
+        f"ln(P_new/P_current) + beta_comp * ln(C_new/C_current)). Use beta_1 (or the supplied price "
+        f"elasticity) for beta_price and beta_2 for beta_comp; hold other inputs constant unless the question "
+        f"changes them. Estimate profit from inventory-capped sales, unit cost, and the 20% unsold-stock "
+        f"holding penalty. Clearly call these directional what-if estimates, not a new optimization. "
+        f"Do not say no forecast exists merely because the hypothetical is not already simulated. "
+        f"Treat user constraints as decision criteria and never recommend violating supplied guardrails; "
+        f"if a required coefficient is absent, state that limitation rather than inventing it.\n\n"
         f"Provide an executive analysis under 100 words in exactly two short sections: "
         f"**Causal drivers** and **Operational recommendation**. State the demand-versus-stock "
         f"position and profit implications. Recommend only measured price or promotion actions."
@@ -122,6 +158,7 @@ def explain_pricing(
             elasticity=elasticity,
             unit_cost=unit_cost,
             inventory=inventory,
+            user_question=user_question,
         )
 
     if not GROQ_API_KEY.strip():

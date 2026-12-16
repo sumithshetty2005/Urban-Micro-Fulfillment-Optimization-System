@@ -82,6 +82,48 @@ def test_job_status_allows_120_polls_per_minute(client, monkeypatch):
     assert client.get(path).status_code == 429
 
 
+def test_pricing_strategy_accepts_question_and_model_context(client, monkeypatch):
+    received = {}
+
+    def fake_explain_pricing(**kwargs):
+        received.update(kwargs)
+        return "Grounded pricing recommendation."
+
+    monkeypatch.setattr(backend_main, "explain_pricing", fake_explain_pricing)
+    app.dependency_overrides[get_current_user] = lambda: principal(UserRole.VIEWER)
+    payload = {
+        "sku_id": "SKU_001",
+        "price": 18,
+        "comp_price": 17,
+        "promo": 1,
+        "temp": 28,
+        "rain": 0,
+        "weekend": 1,
+        "festival": 0,
+        "holiday": 0,
+        "tod": "Evening",
+        "predicted_demand": 80,
+        "predicted_revenue": 1440,
+        "predicted_profit": 520,
+        "elasticity": -1.2,
+        "unit_cost": 11,
+        "inventory": 100,
+        "user_question": "What if inventory drops to 80 units?",
+        "sku_metrics": {"current_price": 18},
+        "ols_coefficients": {"beta_1": -1.2},
+        "guardrail_status": {"guardrail_warning": "Margin floor applies"},
+        "xai_contributions": {"My Price Impact": 2.5},
+    }
+
+    response = client.post("/api/pricing/strategy", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["explanation"] == "Grounded pricing recommendation."
+    assert received["user_question"] == payload["user_question"]
+    assert received["simulation_context"]["ols_coefficients"] == payload["ols_coefficients"]
+    assert received["simulation_context"]["xai_contributions"] == payload["xai_contributions"]
+
+
 def test_login_returns_jwt_with_rate_limiting_enabled(client, monkeypatch):
     user = SimpleNamespace(
         id=7,

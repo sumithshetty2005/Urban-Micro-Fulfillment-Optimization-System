@@ -210,6 +210,30 @@ class RetrainJobRequest(BaseModel):
     period: Literal["Last 7 Days", "Last 30 Days", "Last Quarter"] = "Last Quarter"
 
 
+class PricingStrategyRequest(BaseModel):
+    sku_id: str = Field(min_length=1, max_length=100)
+    price: float = Field(gt=0)
+    comp_price: float = Field(gt=0)
+    promo: Literal[0, 1]
+    temp: float
+    rain: Literal[0, 1]
+    weekend: Literal[0, 1]
+    festival: Literal[0, 1]
+    holiday: Literal[0, 1]
+    tod: Literal["Morning", "Afternoon", "Evening", "Night"]
+    predicted_demand: float = Field(ge=0)
+    predicted_revenue: float = Field(ge=0)
+    predicted_profit: float
+    elasticity: float
+    unit_cost: float = Field(ge=0)
+    inventory: int = Field(gt=0, le=1_000_000)
+    user_question: str | None = Field(default=None, max_length=1200)
+    sku_metrics: dict[str, float | int | str | bool | None] = Field(default_factory=dict)
+    ols_coefficients: dict[str, float] = Field(default_factory=dict)
+    guardrail_status: dict[str, float | int | str | bool | None] = Field(default_factory=dict)
+    xai_contributions: dict[str, float] = Field(default_factory=dict)
+
+
 async def enqueue_job(task, task_name: str, payload: dict, tenant_id: str):
     job_id = str(uuid4())
     payload = {**payload, "tenant_id": tenant_id}
@@ -394,6 +418,35 @@ def explain_pricing_with_llm(
         elasticity=elasticity,
         unit_cost=unit_cost,
         inventory=inventory,
+    )
+    return {"explanation": explanation}
+
+
+@app.post("/api/pricing/strategy")
+@limiter.limit("5/minute")
+def create_pricing_strategy(
+    request: Request,
+    response: Response,
+    body: PricingStrategyRequest,
+    user: User = Depends(get_current_user),
+):
+    explanation = explain_pricing(
+        **body.model_dump(
+            exclude={
+                "user_question",
+                "sku_metrics",
+                "ols_coefficients",
+                "guardrail_status",
+                "xai_contributions",
+            }
+        ),
+        user_question=body.user_question,
+        simulation_context={
+            "sku_metrics": body.sku_metrics,
+            "ols_coefficients": body.ols_coefficients,
+            "guardrail_status": body.guardrail_status,
+            "xai_contributions": body.xai_contributions,
+        },
     )
     return {"explanation": explanation}
 

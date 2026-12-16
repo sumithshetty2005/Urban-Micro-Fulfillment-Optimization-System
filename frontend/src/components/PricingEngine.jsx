@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import useJobPoller from '../hooks/useJobPoller';
 import { apiFetch, readApiResponse } from '../api/client';
 import { 
@@ -31,14 +31,138 @@ export function formatNumber(value, digits = 2) {
   return Number.isFinite(Number(value)) ? Number(value).toFixed(digits) : '—';
 }
 
-export function predictBoundedDemand(logDemand, pricingData) {
-  const logMin = Number.isFinite(Number(pricingData?.prediction_log_min))
-    ? Number(pricingData.prediction_log_min)
-    : 0;
-  const logMax = Number.isFinite(Number(pricingData?.prediction_log_max))
-    ? Number(pricingData.prediction_log_max)
-    : Math.log1p(10000);
-  return Math.max(0, Math.expm1(Math.min(logMax, Math.max(logMin, logDemand))));
+export function predictBoundedDemand(logDemand) {
+  // Training-range bounds flatten counterfactuals at either edge; keep only a numeric safety cap.
+  const maximumDemand = 1_000_000;
+  return Math.max(0, Math.expm1(Math.min(Math.log1p(maximumDemand), logDemand)));
+}
+
+function createDemandModel(pricingData, inputs) {
+  if (!pricingData?.coefs || !pricingData?.metrics || !inputs) return null;
+
+  const { coefs } = pricingData;
+  const basePrice = Number(pricingData.metrics.current_price);
+  const baseCompetitorPrice = Number(pricingData.baselines?.mean_comp_price ?? basePrice);
+  const baselineDemand = Number(pricingData.metrics.current_predicted_demand);
+  if (!(basePrice > 0) || !(baseCompetitorPrice > 0) || !(inputs.price > 0) || !(inputs.compPrice > 0)) {
+    return null;
+  }
+  if (!Number.isFinite(baselineDemand) || baselineDemand < 0) return null;
+
+  const features = [
+    { name: 'My Price Impact', coefficient: coefs.beta_1, current: Math.log(inputs.price), baseline: Math.log(basePrice) },
+    { name: 'Competitor Pricing', coefficient: coefs.beta_2, current: Math.log(inputs.compPrice), baseline: Math.log(baseCompetitorPrice) },
+    { name: 'Promotion Lift', coefficient: coefs.beta_3, current: inputs.promo, baseline: 0 },
+    { name: 'Temperature Effect', coefficient: coefs.beta_temp, current: inputs.temp, baseline: 28 },
+    { name: 'Weather (Rain) Impact', coefficient: coefs.beta_rain, current: inputs.rain, baseline: 0 },
+    { name: 'Weekend Surge', coefficient: coefs.beta_weekend, current: inputs.weekend, baseline: 0 },
+    { name: 'Festival Surge', coefficient: coefs.beta_festival, current: inputs.festival, baseline: 0 },
+    { name: 'Holiday Surge', coefficient: coefs.beta_holiday, current: inputs.holiday, baseline: 0 },
+  ];
+  // Anchor at the backend's fitted current forecast. Coefficients describe relative feature
+  // changes; evaluating the rounded intercept and raw controls as an absolute forecast can explode.
+  const demandFor = values => {
+    const logDemand = Math.log1p(baselineDemand) + features.reduce(
+      (total, feature, index) => total + feature.coefficient * (values[index] - feature.baseline),
+      0,
+    );
+    return predictBoundedDemand(logDemand, pricingData);
+  };
+
+  const baselineValues = features.map(feature => feature.baseline);
+  const currentValues = features.map(feature => feature.current);
+  return { features, baselineValues, currentValues, baselineDemand, demandFor };
+}
+
+export function calculateDemandAttributions(pricingData, inputs) {
+  const demandModel = createDemandModel(pricingData, inputs);
+  if (!demandModel) return null;
+
+  const { features, baselineValues, currentValues, baselineDemand, demandFor } = demandModel;
+  const demand = demandFor(currentValues);
+  const factorial = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
+  const count = features.length;
+  const contributions = features.map((feature, index) => {
+    const featureBit = 1 << index;
+    let value = 0;
+    for (let subset = 0; subset < (1 << count); subset += 1) {
+      if (subset & featureBit) continue;
+      const subsetValues = baselineValues.map((baseline, featureIndex) => (
+        subset & (1 << featureIndex) ? currentValues[featureIndex] : baseline
+      ));
+      const subsetSize = subset.toString(2).replace(/0/g, '').length;
+      const weight = factorial[subsetSize] * factorial[count - subsetSize - 1] / factorial[count];
+      const before = demandFor(subsetValues);
+      subsetValues[index] = currentValues[index];
+      value += weight * (demandFor(subsetValues) - before);
+    }
+    return {
+      name: feature.name,
+      value,
+      label: `${value > 0 ? '+' : ''}${formatNumber(value, Math.abs(value) > 0 && Math.abs(value) < 0.1 ? 3 : 1)} units`,
+    };
+  });
+
+  const inventory = Number.isFinite(Number(inputs.inventory)) ? Number(inputs.inventory) : demand;
+  const actualSales = Math.min(inventory, demand);
+  const holdingPenalty = Math.max(0, inventory - demand) * pricingData.unit_cost * 0.2;
+  return {
+    demand,
+    baselineDemand,
+    revenue: inputs.price * demand,
+    profit: (inputs.price - pricingData.unit_cost) * actualSales - holdingPenalty,
+    cost: pricingData.unit_cost,
+    contributions,
+  };
+}
+
+export function buildSimulatorPriceCurve(pricingData, inputs) {
+  const demandModel = createDemandModel(pricingData, inputs);
+  if (!demandModel || !Array.isArray(pricingData.curve)) return [];
+
+  const prices = [...new Set([
+    ...pricingData.curve.map(point => Number(point.price)),
+    Number(inputs.price),
+  ])]
+    .filter(price => Number.isFinite(price) && price > 0)
+    .sort((left, right) => left - right);
+  const inventory = Number.isFinite(Number(inputs.inventory))
+    ? Math.max(0, Number(inputs.inventory))
+    : demandModel.demandFor(demandModel.currentValues);
+  const unitCost = Number(pricingData.unit_cost) || 0;
+
+  return prices.map(price => {
+    const values = [...demandModel.currentValues];
+    values[0] = Math.log(price);
+    const predictedDemand = demandModel.demandFor(values);
+    const actualSales = Math.min(inventory, predictedDemand);
+    const unsoldStock = Math.max(0, inventory - predictedDemand);
+
+    return {
+      price,
+      predicted_demand: predictedDemand,
+      predicted_revenue: price * predictedDemand,
+      predicted_profit: (price - unitCost) * actualSales - unsoldStock * unitCost * 0.2,
+    };
+  });
+}
+
+function renderAssistantResponse(text) {
+  return text.split(/\r?\n/).map((line, index) => {
+    const content = line.trim();
+    if (!content) return null;
+    const isBullet = /^[-•]\s/.test(content);
+    const textContent = isBullet ? content.replace(/^[-•]\s/, '') : content;
+    const segments = textContent.split(/(\*\*[^*]+\*\*)/g).map((segment, partIndex) => (
+      segment.startsWith('**') && segment.endsWith('**')
+        ? <strong key={partIndex}>{segment.slice(2, -2)}</strong>
+        : segment
+    ));
+    if (isBullet) {
+      return <p key={index} className="pl-4 before:mr-2 before:ml-[-1rem] before:content-['•']">{segments}</p>;
+    }
+    return <p key={index}>{segments}</p>;
+  });
 }
 
 export default function PricingEngine({ currentUser }) {
@@ -55,6 +179,7 @@ export default function PricingEngine({ currentUser }) {
   const [showXaiPanel, setShowXaiPanel] = useState(true);
   const [aiExplanation, setAiExplanation] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
+  const [customQuestion, setCustomQuestion] = useState('');
 
   // Retraining & Log Upload States
   const [retrainPeriod, setRetrainPeriod] = useState('Last Quarter');
@@ -75,6 +200,75 @@ export default function PricingEngine({ currentUser }) {
   const [simHoliday, setSimHoliday] = useState(0);
   const [simTod, setSimTod] = useState('Evening');
   const [simInventory, setSimInventory] = useState(250);
+  const simulatorInputs = {
+    price: simPrice,
+    compPrice: simCompPrice,
+    promo: simPromo,
+    temp: simTemp,
+    rain: simRain,
+    weekend: simWeekend,
+    festival: simFestival,
+    holiday: simHoliday,
+    timeOfDay: simTod,
+    inventory: simInventory,
+  };
+  const simulation = useMemo(
+    () => calculateDemandAttributions(pricingData, simulatorInputs),
+    [pricingData, simPrice, simCompPrice, simPromo, simTemp, simRain, simWeekend, simFestival, simHoliday, simTod, simInventory],
+  );
+  const simDemand = simulation?.demand ?? 0;
+  const simRevenue = simulation?.revenue ?? 0;
+  const simProfit = simulation?.profit ?? 0;
+  const simCost = simulation?.cost ?? 0;
+  const attributions = simulation?.contributions ?? [];
+  const simulatorPriceCurve = useMemo(
+    () => buildSimulatorPriceCurve(pricingData, simulatorInputs),
+    [pricingData, simPrice, simCompPrice, simPromo, simTemp, simRain, simWeekend, simFestival, simHoliday, simTod, simInventory],
+  );
+  const simulatorOptimalPoint = simulatorPriceCurve.reduce(
+    (best, point) => (!best || point.predicted_profit > best.predicted_profit ? point : best),
+    null,
+  );
+  const liveNarrative = useMemo(() => {
+    if (!simulation || !pricingData) return null;
+
+    const describeDriver = contribution => {
+      switch (contribution.name) {
+        case 'My Price Impact':
+          return simPrice >= pricingData.metrics.current_price ? 'Higher unit price' : 'Lower unit price';
+        case 'Competitor Pricing':
+          return simCompPrice >= (pricingData.baselines?.mean_comp_price ?? pricingData.metrics.current_price)
+            ? 'Higher competitor price'
+            : 'Lower competitor price';
+        case 'Promotion Lift':
+          return simPromo ? 'Active promotion' : 'Promotion change';
+        case 'Temperature Effect':
+          return simTemp >= 28 ? 'Warmer weather' : 'Cooler weather';
+        case 'Weather (Rain) Impact':
+          return simRain ? 'Rain' : 'Clearer weather';
+        case 'Weekend Surge':
+          return simWeekend ? 'Weekend demand' : 'Weekday demand';
+        case 'Festival Surge':
+          return simFestival ? 'Festival demand' : 'Non-festival demand';
+        case 'Holiday Surge':
+          return simHoliday ? 'Holiday demand' : 'Non-holiday demand';
+        default:
+          return contribution.name;
+      }
+    };
+    const validContributions = simulation.contributions.filter(item => Number.isFinite(item.value));
+    const isUnchanged = validContributions.every(item => Math.abs(item.value) < 0.0005);
+    const ranked = validContributions
+      .filter(item => Math.abs(item.value) >= 0.0005)
+      .map(item => ({ ...item, description: describeDriver(item) }));
+
+    return {
+      isUnchanged,
+      positiveDrivers: ranked.filter(item => item.value > 0).sort((a, b) => b.value - a.value).slice(0, 2),
+      negativeDrivers: ranked.filter(item => item.value < 0).sort((a, b) => a.value - b.value).slice(0, 2),
+      netChange: simulation.demand - simulation.baselineDemand,
+    };
+  }, [simulation, pricingData, simPrice, simCompPrice, simPromo, simTemp, simRain, simWeekend, simFestival, simHoliday]);
 
   // Fetch unique SKUs
   useEffect(() => {
@@ -174,127 +368,90 @@ export default function PricingEngine({ currentUser }) {
     simInventory
   ]);
 
-  const fetchAiExplanation = () => {
+  const requestAssistant = async (question = '', inputOverrides = {}) => {
     if (!pricingData) return;
     setAiLoading(true);
     setAiExplanation('');
 
-    const query = new URLSearchParams({
-      sku_id: selectedSku,
-      price: simPrice,
-      comp_price: simCompPrice,
-      promo: simPromo,
-      temp: simTemp,
-      rain: simRain,
-      weekend: simWeekend,
-      festival: simFestival,
-      holiday: simHoliday,
-      tod: simTod,
-      predicted_demand: simDemand,
-      predicted_revenue: simRevenue,
-      predicted_profit: simProfit,
-      elasticity: pricingData.elasticity,
-      unit_cost: pricingData.unit_cost,
-      inventory: simInventory
-    }).toString();
+    const inputs = { ...simulatorInputs, ...inputOverrides };
+    const result = calculateDemandAttributions(pricingData, inputs);
+    if (!result) {
+      setAiExplanation('Could not calculate a strategy because the current price inputs are invalid.');
+      setAiLoading(false);
+      return;
+    }
 
-    apiFetch(`/api/pricing/explain?${query}`)
-      .then(readApiResponse)
-      .then(data => {
-        setAiExplanation(data.explanation.replace(/\*\*/g, ''));
-        setAiLoading(false);
-      })
-      .catch(err => {
-        console.error(err);
-        setAiExplanation('Failed to load strategic recommendations. Verify backend connectivity.');
-        setAiLoading(false);
+    try {
+      const response = await apiFetch('/api/pricing/strategy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sku_id: selectedSku,
+          price: inputs.price,
+          comp_price: inputs.compPrice,
+          promo: inputs.promo,
+          temp: inputs.temp,
+          rain: inputs.rain,
+          weekend: inputs.weekend,
+          festival: inputs.festival,
+          holiday: inputs.holiday,
+          tod: inputs.timeOfDay,
+          predicted_demand: result.demand,
+          predicted_revenue: result.revenue,
+          predicted_profit: result.profit,
+          elasticity: pricingData.elasticity,
+          unit_cost: pricingData.unit_cost,
+          inventory: inputs.inventory,
+          user_question: question.trim() || null,
+          sku_metrics: pricingData.metrics,
+          ols_coefficients: pricingData.coefs,
+          guardrail_status: pricingData.guardrail_audit || {},
+          xai_contributions: Object.fromEntries(result.contributions.map(item => [item.name, item.value])),
+        }),
       });
+      const data = await readApiResponse(response);
+      if (!response.ok) throw new Error(data.detail || 'Pricing strategy request failed');
+      setAiExplanation(data.explanation);
+    } catch (err) {
+      console.error(err);
+      setAiExplanation(err.message || 'Failed to load strategic recommendations. Verify backend connectivity.');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const fetchAiExplanation = event => {
+    event?.preventDefault();
+    requestAssistant(customQuestion);
   };
 
   const runPresetScenario = (preset) => {
     if (!pricingData) return;
     
-    let nextPrice = simPrice;
-    let nextCompPrice = simCompPrice;
-    let nextPromo = simPromo;
-    let nextTemp = simTemp;
-    let nextRain = simRain;
-    let nextWeekend = simWeekend;
-    let nextFestival = simFestival;
-    let nextHoliday = simHoliday;
-    let nextTod = simTod;
+    const nextInputs = { ...simulatorInputs };
+    let question = '';
     
     if (preset === 'comp_drop') {
-      nextCompPrice = pricingData.baselines.mean_comp_price * 0.9;
-      setSimCompPrice(nextCompPrice);
+      nextInputs.compPrice = pricingData.baselines.mean_comp_price * 0.9;
+      question = 'What is the impact if the competitor drops its price by 10%?';
+      setSimCompPrice(nextInputs.compPrice);
     } else if (preset === 'max_vol') {
-      nextPrice = pricingData.metrics.current_price * 0.85;
-      nextPromo = 1;
-      setSimPrice(nextPrice);
+      nextInputs.price = pricingData.metrics.current_price * 0.85;
+      nextInputs.promo = 1;
+      question = 'How does a 15% price reduction with an active promotion affect demand and profit?';
+      setSimPrice(nextInputs.price);
       setSimPromo(1);
     } else if (preset === 'rainy_weekend') {
-      nextRain = 1;
-      nextWeekend = 1;
-      nextTod = 'Evening';
+      nextInputs.rain = 1;
+      nextInputs.weekend = 1;
+      nextInputs.timeOfDay = 'Evening';
+      question = 'What is the effect of a rainy weekend evening on this SKU?';
       setSimRain(1);
       setSimWeekend(1);
       setSimTod('Evening');
     }
-
-    const { coefs, unit_cost } = pricingData;
-    let baselineLog = coefs.beta_0 + 
-                      (coefs.beta_2 * Math.log(nextCompPrice)) + 
-                      (coefs.beta_3 * nextPromo) + 
-                      (coefs.beta_temp * nextTemp) + 
-                      (coefs.beta_rain * nextRain) + 
-                      (coefs.beta_weekend * nextWeekend) + 
-                      (coefs.beta_festival * nextFestival) + 
-                      (coefs.beta_holiday * nextHoliday);
-
-    if (nextTod === "Afternoon") baselineLog += coefs.beta_tod_afternoon;
-    else if (nextTod === "Evening") baselineLog += coefs.beta_tod_evening;
-    else if (nextTod === "Night") baselineLog += coefs.beta_tod_night;
-
-    const calculatedDemand = predictBoundedDemand(
-      baselineLog + coefs.beta_1 * Math.log(nextPrice),
-      pricingData,
-    );
-    const calculatedRevenue = nextPrice * calculatedDemand;
-    const calculatedProfit = (nextPrice - unit_cost) * calculatedDemand;
-
-    setAiLoading(true);
-    setAiExplanation('');
-
-    const query = new URLSearchParams({
-      sku_id: selectedSku,
-      price: nextPrice,
-      comp_price: nextCompPrice,
-      promo: nextPromo,
-      temp: nextTemp,
-      rain: nextRain,
-      weekend: nextWeekend,
-      festival: nextFestival,
-      holiday: nextHoliday,
-      tod: nextTod,
-      predicted_demand: calculatedDemand,
-      predicted_revenue: calculatedRevenue,
-      predicted_profit: calculatedProfit,
-      elasticity: pricingData.elasticity,
-      unit_cost: pricingData.unit_cost,
-      inventory: simInventory
-    }).toString();
-
-    apiFetch(`/api/pricing/explain?${query}`)
-      .then(readApiResponse)
-      .then(data => {
-        setAiExplanation(data.explanation.replace(/\*\*/g, ''));
-        setAiLoading(false);
-      })
-      .catch(err => {
-        console.error(err);
-        setAiExplanation('Failed to load strategic recommendations. Verify backend connectivity.');
-        setAiLoading(false);
-      });
+    setCustomQuestion(question);
+    requestAssistant(question, nextInputs);
   };
 
   const handleRetrain = async () => {
@@ -309,6 +466,24 @@ export default function PricingEngine({ currentUser }) {
       setRetrainStatus({ type: 'error', message: err.message || 'Model retraining failed.' });
     } finally {
       setRetrainLoading(false);
+    }
+  };
+
+  const handleOptimize = async () => {
+    if (!selectedSku) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await runPricingJob('/api/pricing/optimize', {
+        sku_id: selectedSku,
+        inventory: simInventory,
+        period: retrainPeriod,
+      });
+      setPricingData(data);
+    } catch (err) {
+      setError(err.message || 'Pricing optimization failed.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -354,119 +529,7 @@ export default function PricingEngine({ currentUser }) {
     );
   }
 
-  // Calculate What-If Simulator and Explainable AI (XAI) attributions dynamically
-  let simDemand = 0;
-  let simRevenue = 0;
-  let simProfit = 0;
-  let simCost = 0;
-  let attributions = [];
-  
-  if (pricingData) {
-    const { coefs, unit_cost } = pricingData;
-    simCost = unit_cost;
-
-    // 1. Construct log baseline demand
-    let baselineLog = coefs.beta_0 + 
-                      (coefs.beta_2 * Math.log(simCompPrice)) + 
-                      (coefs.beta_3 * simPromo) + 
-                      (coefs.beta_temp * simTemp) + 
-                      (coefs.beta_rain * simRain) + 
-                      (coefs.beta_weekend * simWeekend) + 
-                      (coefs.beta_festival * simFestival) + 
-                      (coefs.beta_holiday * simHoliday);
-
-    // Apply Time of Day dummy coefficient shifts
-    if (simTod === "Afternoon") baselineLog += coefs.beta_tod_afternoon;
-    else if (simTod === "Evening") baselineLog += coefs.beta_tod_evening;
-    else if (simTod === "Night") baselineLog += coefs.beta_tod_night;
-
-    // 2. Predict quantity: Q = exp(baseline_log + beta_1 * ln(Price)) - 1
-    simDemand = predictBoundedDemand(
-      baselineLog + coefs.beta_1 * Math.log(simPrice),
-      pricingData,
-    );
-    
-    // 3. Compute revenue and profit margins
-    simRevenue = simPrice * simDemand;
-    simProfit = (simPrice - simCost) * simDemand;
-
-    // 4. Calculate Explainable AI (XAI) Marginal Unit Attributions
-    // We compute what the demand would be if each feature was in its baseline/zero state,
-    // and subtract it from the current simulation demand.
-    
-    // Price Attribution (compare to current price vs a standard high price reference)
-    const demandWithoutPriceEffect = predictBoundedDemand(baselineLog, pricingData);
-    const priceAttr = simDemand - demandWithoutPriceEffect;
-
-    // Competitor Price Attribution (compared to competitor price = 1.0, close to log(0))
-    const baselineNoComp = baselineLog - (coefs.beta_2 * Math.log(simCompPrice));
-    const demandNoComp = predictBoundedDemand(
-      baselineNoComp + coefs.beta_1 * Math.log(simPrice),
-      pricingData,
-    );
-    const compAttr = simDemand - demandNoComp;
-
-    // Promo Attribution
-    const baselineNoPromo = baselineLog - (coefs.beta_3 * simPromo);
-    const demandNoPromo = predictBoundedDemand(
-      baselineNoPromo + coefs.beta_1 * Math.log(simPrice),
-      pricingData,
-    );
-    const promoAttr = simDemand - demandNoPromo;
-
-    // Temp Attribution (deviation from 25.0°C baseline reference)
-    const baselineNoTemp = baselineLog - (coefs.beta_temp * simTemp);
-    const demandNoTemp = predictBoundedDemand(
-      baselineNoTemp + coefs.beta_1 * Math.log(simPrice),
-      pricingData,
-    );
-    const tempAttr = simDemand - demandNoTemp;
-
-    // Rain Attribution
-    const baselineNoRain = baselineLog - (coefs.beta_rain * simRain);
-    const demandNoRain = predictBoundedDemand(
-      baselineNoRain + coefs.beta_1 * Math.log(simPrice),
-      pricingData,
-    );
-    const rainAttr = simDemand - demandNoRain;
-
-    // Weekend Attribution
-    const baselineNoWeekend = baselineLog - (coefs.beta_weekend * simWeekend);
-    const demandNoWeekend = predictBoundedDemand(
-      baselineNoWeekend + coefs.beta_1 * Math.log(simPrice),
-      pricingData,
-    );
-    const weekendAttr = simDemand - demandNoWeekend;
-
-    // Festival Attribution
-    const baselineNoFestival = baselineLog - (coefs.beta_festival * simFestival);
-    const demandNoFestival = predictBoundedDemand(
-      baselineNoFestival + coefs.beta_1 * Math.log(simPrice),
-      pricingData,
-    );
-    const festivalAttr = simDemand - demandNoFestival;
-
-    // Holiday Attribution
-    const baselineNoHoliday = baselineLog - (coefs.beta_holiday * simHoliday);
-    const demandNoHoliday = predictBoundedDemand(
-      baselineNoHoliday + coefs.beta_1 * Math.log(simPrice),
-      pricingData,
-    );
-    const holidayAttr = simDemand - demandNoHoliday;
-
-    attributions = [
-      { name: "My Price Impact", value: priceAttr, label: `${priceAttr > 0 ? '+' : ''}${formatNumber(priceAttr, 1)} units` },
-      { name: "Competitor Pricing", value: compAttr, label: `${compAttr > 0 ? '+' : ''}${formatNumber(compAttr, 1)} units` },
-      { name: "Promotion Lift", value: promoAttr, label: `${promoAttr > 0 ? '+' : ''}${formatNumber(promoAttr, 1)} units` },
-      { name: "Temperature Effect", value: tempAttr, label: `${tempAttr > 0 ? '+' : ''}${formatNumber(tempAttr, 1)} units` },
-      { name: "Weather (Rain) Impact", value: rainAttr, label: `${rainAttr > 0 ? '+' : ''}${formatNumber(rainAttr, 1)} units` },
-      { name: "Weekend Surge", value: weekendAttr, label: `${weekendAttr > 0 ? '+' : ''}${formatNumber(weekendAttr, 1)} units` },
-      { name: "Festival Surge", value: festivalAttr, label: `${festivalAttr > 0 ? '+' : ''}${formatNumber(festivalAttr, 1)} units` },
-      { name: "Holiday Surge", value: holidayAttr, label: `${holidayAttr > 0 ? '+' : ''}${formatNumber(holidayAttr, 1)} units` }
-    ];
-  }
-
-  // 5. Recalculate curve and optimal price points client-side based on available inventory
+  // Recalculate curve and optimal price points client-side based on available inventory
   const recalculatedCurve = pricingData ? pricingData.curve.map(pt => {
     const actualSales = Math.min(simInventory, pt.predicted_demand);
     const unsoldStock = Math.max(0, simInventory - pt.predicted_demand);
@@ -504,6 +567,9 @@ export default function PricingEngine({ currentUser }) {
   
   const activeProfitUplift = activeOptimalProfit - recalculatedCurrentProfit;
   const activeProfitUpliftPct = recalculatedCurrentProfit > 0 ? (activeProfitUplift / recalculatedCurrentProfit * 100) : 0;
+  const marginPercent = activeOptimalPrice > 0
+    ? Math.max(0, Math.min(100, ((activeOptimalPrice - (pricingData?.unit_cost || 0)) / activeOptimalPrice) * 100))
+    : 0;
 
   const CustomTooltip = ({ active, payload }) => {
     if (active && payload && payload.length) {
@@ -535,42 +601,67 @@ export default function PricingEngine({ currentUser }) {
   };
 
   return (
-    <div className="relative space-y-8 animate-fadeIn">
+    <div className="pricing-workspace relative space-y-6 animate-fadeIn">
       {pricingJobs.loading && pricingData && (
         <div role="status" className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs text-indigo-800">
           {pricingJobs.job?.stage || 'Optimization queued'} · {pricingJobs.job?.progress || 0}%
         </div>
       )}
       {/* Selector & Header */}
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-[#F8FAFC] p-6 rounded-2xl border border-[#E2E8F0] shadow-sm">
-        <div>
-          <h2 className="text-2xl font-bold tracking-tight text-[#0F172A] flex items-center gap-2">
-            <Sliders className="text-[#4F46E5] w-6 h-6" />
-            Causal Profit Optimization Cockpit
-          </h2>
-          <p className="text-[#475569] mt-1 text-sm font-medium">
-            Fits a log-log demand curve to isolate elasticity coefficients and solves for the price point that maximizes <strong className="text-[#4F46E5] font-semibold">Total Net Profit</strong>.
-          </p>
+      <div className="hero-summary flex flex-col gap-6 p-6 lg:flex-row lg:items-center lg:justify-between">
+        <div className="min-w-0 flex-1">
+          <span className="inline-flex rounded-full border border-white/80 bg-white/70 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#52525B]">
+            Current SKU Strategy
+          </span>
+          <div className="mt-3 flex flex-wrap items-end gap-x-5 gap-y-2">
+            <div>
+              <h2 className="font-mono text-lg font-semibold tracking-tight text-[#18181B]">{selectedSku || 'Select a SKU'}</h2>
+              <p className="mt-1 text-xs text-[#71717A]">Causal demand model · guardrailed profit recommendation</p>
+            </div>
+            {pricingData && (
+              <div className="metric-value text-3xl font-semibold tracking-tight text-[#18181B]">
+                ₹{formatNumber(activeOptimalPrice, 2)}
+                <span className="ml-2 text-xs font-medium text-[#71717A]">optimal price</span>
+              </div>
+            )}
+          </div>
+          {pricingData && (
+            <div className="mt-5 max-w-xl">
+              <div className="mb-1.5 flex items-center justify-between text-[10px] font-medium text-[#71717A]">
+                <span>Recommended gross margin</span>
+                <span className="tabular-nums">{formatNumber(marginPercent, 1)}%</span>
+              </div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-white/80">
+                <div className="h-full rounded-full bg-[#3B82F6]" style={{ width: `${marginPercent}%` }} />
+              </div>
+            </div>
+          )}
         </div>
 
-        <div className="flex items-center gap-3">
-          <label htmlFor="sku-selector" className="text-sm font-bold text-[#475569] whitespace-nowrap">
-            Select SKU:
-          </label>
-          <div className="relative group">
-            <select
-              id="sku-selector"
-              value={selectedSku}
-              onChange={(e) => setSelectedSku(e.target.value)}
-              className="relative w-48 bg-white border border-[#CBD5E1] text-[#0F172A] rounded-lg px-4 py-2 text-sm focus:outline-none focus:border-[#4F46E5] cursor-pointer font-semibold shadow-sm"
-            >
-              {skus.map(sku => (
-                <option key={sku} value={sku} className="bg-white text-[#0F172A]">
-                  {sku}
-                </option>
-              ))}
-            </select>
-          </div>
+        <div className="flex flex-wrap items-center gap-2 lg:justify-end">
+          <label htmlFor="sku-selector" className="sr-only">Select SKU</label>
+          <select
+            id="sku-selector"
+            value={selectedSku}
+            onChange={(e) => setSelectedSku(e.target.value)}
+            className="min-h-10 rounded-lg border border-[#E4E4E7] bg-white/90 px-3 text-xs font-mono text-[#18181B] outline-none focus:border-[#3B82F6] focus:ring-2 focus:ring-blue-100"
+          >
+            {skus.map(sku => (
+              <option key={sku} value={sku}>{sku}</option>
+            ))}
+          </select>
+          {canManagePricing && (
+            <>
+              <button type="button" onClick={handleOptimize} disabled={loading || !selectedSku} className="primary-action flex min-h-10 items-center gap-2 px-3.5 text-xs font-semibold disabled:cursor-wait disabled:opacity-60">
+                <TrendingUp className="h-3.5 w-3.5" />
+                Run Optimization
+              </button>
+              <button type="button" onClick={handleRetrain} disabled={loading || retrainLoading || !selectedSku} className="flex min-h-10 items-center gap-2 rounded-lg border border-[#D4D4D8] bg-white/70 px-3.5 text-xs font-semibold text-[#3F3F46] transition hover:bg-white disabled:cursor-wait disabled:opacity-60">
+                <RotateCcw className="h-3.5 w-3.5" />
+                Retrain OLS
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -766,41 +857,47 @@ export default function PricingEngine({ currentUser }) {
                       </span>
                       <span className="flex items-center gap-1.5 text-slate-400 font-medium">
                         <span className="w-3 h-3 rounded-full border border-dashed border-slate-500"></span>
-                        Profit-Optimal Price Barrier
+                        What-If Profit Optimum
                       </span>
                     </div>
                   </div>
                   <p className="text-slate-400 text-sm mb-6">
-                    Observe how the revenue peak and net profit peak diverge due to unit margins. Our solver aims for the profit peak.
+                    Curves use the current simulator inputs across the price range. Dots show the selected price; dashed lines mark it and the profit-maximizing price.
                   </p>
                 </div>
 
                 <div className="h-80 w-full font-mono text-xs">
                   <ResponsiveContainer width="100%" height="100%">
                     <LineChart 
-                      data={recalculatedCurve} 
+                      data={simulatorPriceCurve}
                       margin={{ top: 10, right: 20, left: 10, bottom: 10 }}
                     >
-                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(51, 65, 85, 0.3)" />
+                      <CartesianGrid strokeDasharray="3 3" stroke="#E4E4E7" />
                       <XAxis 
+                        type="number"
                         dataKey="price" 
-                        stroke="#64748b" 
+                        scale="linear"
+                        domain={['dataMin', 'dataMax']}
+                        tickCount={6}
+                        minTickGap={24}
+                        stroke="#A1A1AA"
                         tickFormatter={(v) => `₹${formatNumber(v, 1)}`}
                         dy={10}
                       />
                       <YAxis 
-                        stroke="#64748b" 
+                        stroke="#A1A1AA"
                         tickFormatter={(v) => `₹${v}`}
                         dx={-10}
                       />
                       <Tooltip content={<CustomTooltip />} />
                       
-                      {/* Highlight Optimal Price line based on Profit */}
-                      <ReferenceLine 
-                        x={activeOptimalPrice} 
-                        stroke="rgba(16, 185, 129, 0.4)" 
-                        strokeDasharray="4 4"
-                      />
+                      {simulatorOptimalPoint && (
+                        <ReferenceLine
+                          x={simulatorOptimalPoint.price}
+                          stroke="rgba(16, 185, 129, 0.4)"
+                          strokeDasharray="4 4"
+                        />
+                      )}
 
                       {/* Highlight Simulated Price line and dot intersection */}
                       <ReferenceLine 
@@ -845,14 +942,16 @@ export default function PricingEngine({ currentUser }) {
                       />
  
                       {/* Optimal Profit Dot Marker */}
-                      <ReferenceDot 
-                        x={activeOptimalPrice} 
-                        y={activeOptimalProfit} 
-                        r={6} 
-                        fill="#10b981" 
-                        stroke="#0f172a" 
-                        strokeWidth={2}
-                      />
+                      {simulatorOptimalPoint && (
+                        <ReferenceDot
+                          x={simulatorOptimalPoint.price}
+                          y={simulatorOptimalPoint.predicted_profit}
+                          r={6}
+                          fill="#10b981"
+                          stroke="#0f172a"
+                          strokeWidth={2}
+                        />
+                      )}
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
@@ -1360,18 +1459,18 @@ export default function PricingEngine({ currentUser }) {
 
               {/* EXPLAINABLE AI (XAI) PANEL */}
               {showXaiPanel && (
-                <div className="glass-panel p-6 rounded-2xl border border-purple-500/10 animate-fadeIn">
-                  <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-6">
+                <div className="glass-panel p-6 rounded-2xl animate-fadeIn">
+                  <div className="flex items-center justify-between border-b border-[#E4E4E7] pb-4 mb-6">
                     <div>
-                      <h3 className="text-lg font-bold text-[#0F172A] flex items-center gap-2">
-                        <Sparkles className="w-4 h-4 text-purple-400" />
+                      <h3 className="text-lg font-semibold tracking-tight text-[#18181B] flex items-center gap-2">
+                        <Sparkles className="w-4 h-4 text-[#3B82F6]" />
                         Explainable AI (XAI) Causal Breakdown
                       </h3>
-                      <p className="text-[#475569] text-xs mt-0.5">
+                      <p className="text-[#71717A] text-xs mt-0.5">
                         Decomposes the simulated prediction, showing the positive or negative <b>marginal unit contributions</b> of each variable.
                       </p>
                     </div>
-                    <span className="text-[10px] uppercase font-bold text-purple-400 bg-purple-500/10 px-2.5 py-1 rounded border border-purple-500/20">
+                    <span className="text-[10px] uppercase font-semibold tracking-wider text-[#52525B] bg-[#F4F4F5] px-2.5 py-1 rounded border border-[#E4E4E7]">
                       SHAP-Style Attribution
                     </span>
                   </div>
@@ -1383,24 +1482,24 @@ export default function PricingEngine({ currentUser }) {
                         const isPositive = attr.value >= 0;
                         // Calculate percentage of demand to scale the visual bars
                         const absVal = Math.abs(attr.value);
-                        const maxAttr = Math.max(...attributions.map(a => Math.abs(a.value)), 1.0);
+                        const maxAttr = Math.max(...attributions.map(a => Math.abs(a.value)), Number.EPSILON);
                         const widthPct = Math.min(100, (absVal / maxAttr) * 100);
 
                         return (
                           <div key={idx} className="space-y-1.5">
                             <div className="flex justify-between text-xs font-semibold">
                               <span className="text-[#0F172A]">{attr.name}</span>
-                              <span className={`font-mono font-bold ${isPositive ? 'text-emerald-400' : 'text-amber-400'}`}>
+                              <span className={`font-mono font-semibold ${isPositive ? 'text-[#059669]' : 'text-[#DC2626]'}`}>
                                 {attr.label}
                               </span>
                             </div>
                             
-                            <div className="w-full bg-[#E2E8F0] h-2 rounded-full overflow-hidden border border-[#CBD5E1] relative">
+                            <div className="w-full bg-[#F4F4F5] h-2 rounded-full overflow-hidden relative">
                               <div 
                                 className={`h-full rounded-full transition-all duration-300 ${
                                   isPositive 
-                                    ? 'bg-gradient-to-r from-emerald-600 to-teal-500' 
-                                    : 'bg-gradient-to-r from-amber-600 to-rose-500'
+                                    ? 'bg-[#10B981]'
+                                    : 'bg-[#3B82F6]'
                                 }`}
                                 style={{ width: `${widthPct}%` }}
                               />
@@ -1408,20 +1507,65 @@ export default function PricingEngine({ currentUser }) {
                           </div>
                         );
                       })}
+                      {liveNarrative && (
+                        <div className="rounded-xl border border-[#EFE6E4] bg-[#FBF6F5] p-3.5 text-xs leading-relaxed text-[#3F3F46]">
+                          <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#71717A]">
+                            Live Causal Summary
+                          </p>
+                          {liveNarrative.isUnchanged ? (
+                            <p>
+                              All simulator inputs match the SKU baseline; adjust any slider, toggle, or scenario chip above to see live causal drivers.
+                            </p>
+                          ) : (
+                            <p>
+                              The main demand lifts are{' '}
+                              {liveNarrative.positiveDrivers.length > 0
+                                ? liveNarrative.positiveDrivers.map((driver, index) => (
+                                  <React.Fragment key={driver.name}>
+                                    {index > 0 && ' and '}
+                                    <strong>{driver.description} (+{formatNumber(driver.value, Math.abs(driver.value) < 0.1 ? 3 : 1)} units)</strong>
+                                  </React.Fragment>
+                                ))
+                                : 'none right now'}
+                              , while the strongest drags are{' '}
+                              {liveNarrative.negativeDrivers.length > 0
+                                ? liveNarrative.negativeDrivers.map((driver, index) => (
+                                  <React.Fragment key={driver.name}>
+                                    {index > 0 && ' and '}
+                                    <strong>{driver.description} ({formatNumber(driver.value, Math.abs(driver.value) < 0.1 ? 3 : 1)} units)</strong>
+                                  </React.Fragment>
+                                ))
+                                : 'none right now'}.
+                            </p>
+                          )}
+                          <p className="mt-1.5">
+                            Net effect: projected demand shifts by{' '}
+                            <strong>{liveNarrative.netChange > 0 ? '+' : ''}{formatNumber(liveNarrative.netChange, Math.abs(liveNarrative.netChange) > 0 && Math.abs(liveNarrative.netChange) < 0.1 ? 3 : 1)} units</strong>
+                            {' '}to <strong>{formatNumber(simDemand, 1)} units</strong>, generating{' '}
+                            <strong>₹{formatNumber(simProfit, 2)}</strong> in expected net profit.
+                          </p>
+                          {simDemand > simInventory && (
+                            <p className="mt-1.5 font-medium text-[#92400E]">
+                              Demand exceeds current stock—consider raising price to protect margin.
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     {/* Educational & LLM strategy panel */}
-                    <div className="bg-[#0F172A] p-6 rounded-xl border border-slate-700 flex flex-col justify-between space-y-6">
+                    <div className="bg-white p-6 rounded-xl border border-[#E4E4E7] flex flex-col justify-between space-y-6">
                       <div className="space-y-4">
                         <div className="flex items-center justify-between">
-                          <h4 className="text-sm font-bold text-white flex items-center gap-1.5">
-                            <Sparkles className="w-4 h-4 text-purple-400" />
+                          <h4 className="text-sm font-semibold text-[#18181B] flex items-center gap-1.5">
+                            <Sparkles className="w-4 h-4 text-[#3B82F6]" />
                             Urban AI Pricing Assistant
                           </h4>
                           <button
+                            type="button"
                             onClick={fetchAiExplanation}
                             disabled={aiLoading}
-                            className="px-3 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:bg-purple-800 text-white rounded-lg text-[10.5px] font-bold tracking-wide transition flex items-center gap-1 shadow-md shadow-purple-600/15"
+                            className="px-3.5 py-1.5 bg-[#18181B] hover:bg-[#27272A] disabled:bg-[#71717A] text-white rounded-lg text-xs font-medium transition flex items-center gap-1"
                           >
                             {aiLoading ? (
                               <>
@@ -1437,55 +1581,82 @@ export default function PricingEngine({ currentUser }) {
                           </button>
                         </div>
 
-                        <div className="bg-[#111827]/40 p-3 rounded-lg border border-[#C0C0C0]/25">
-                          <p className="text-[10px] uppercase font-bold text-amber-400 tracking-wider mb-2">Suggested Scenarios:</p>
+                        <div className="bg-[#FBF6F5] p-3.5 rounded-xl border border-[#E4E4E7]">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#71717A] mb-2">Suggested Scenarios:</p>
                           <div className="flex flex-wrap gap-2">
                             <button
                               onClick={() => runPresetScenario('comp_drop')}
-                              className="px-2.5 py-1 bg-[#F0F0F0] hover:bg-[#E5E5E5] border border-[#C0C0C0] text-[10.5px] text-[#111827] rounded-full font-semibold transition hover:scale-[1.02] active:scale-[0.98]"
+                              className="px-3 py-1.5 bg-white border border-[#E4E4E7] text-[#18181B] hover:border-[#3B82F6] hover:bg-[#F8FAFC] rounded-full text-xs font-medium shadow-2xs transition"
                             >
                               📉 Competitor drops price by 10%
                             </button>
                             <button
                               onClick={() => runPresetScenario('max_vol')}
-                              className="px-2.5 py-1 bg-[#F0F0F0] hover:bg-[#E5E5E5] border border-[#C0C0C0] text-[10.5px] text-[#111827] rounded-full font-semibold transition hover:scale-[1.02] active:scale-[0.98]"
+                              className="px-3 py-1.5 bg-white border border-[#E4E4E7] text-[#18181B] hover:border-[#3B82F6] hover:bg-[#F8FAFC] rounded-full text-xs font-medium shadow-2xs transition"
                             >
                               🚀 Optimize for max volume focus
                             </button>
                             <button
                               onClick={() => runPresetScenario('rainy_weekend')}
-                              className="px-2.5 py-1 bg-[#F0F0F0] hover:bg-[#E5E5E5] border border-[#C0C0C0] text-[10.5px] text-[#111827] rounded-full font-semibold transition hover:scale-[1.02] active:scale-[0.98]"
+                              className="px-3 py-1.5 bg-white border border-[#E4E4E7] text-[#18181B] hover:border-[#3B82F6] hover:bg-[#F8FAFC] rounded-full text-xs font-medium shadow-2xs transition"
                             >
                               🌧️ Simulate rainy weekend evening
                             </button>
                           </div>
                         </div>
 
-                        {aiExplanation ? (
-                          <div className="p-4 rounded-xl bg-purple-500/10 border border-purple-500/20 text-xs text-white whitespace-pre-line leading-relaxed shadow-inner">
-                            {aiExplanation}
+                        <form onSubmit={fetchAiExplanation} className="flex flex-col gap-2 sm:flex-row">
+                          <label htmlFor="pricing-assistant-question" className="sr-only">Ask a custom pricing question</label>
+                          <input
+                            id="pricing-assistant-question"
+                            type="text"
+                            value={customQuestion}
+                            onChange={event => setCustomQuestion(event.target.value)}
+                            placeholder="Ask a custom pricing question or constraint (e.g., What if inventory drops to 80 units during a festival?)..."
+                            className="min-h-10 min-w-0 flex-1 rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-xs text-[#18181B] placeholder:text-[#A1A1AA] focus:border-[#3B82F6] focus:outline-none focus:ring-2 focus:ring-blue-100"
+                          />
+                          <button
+                            type="submit"
+                            disabled={aiLoading}
+                            className="min-h-10 shrink-0 rounded-lg bg-[#18181B] px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[#27272A] disabled:cursor-wait disabled:opacity-60"
+                          >
+                            Ask / Get Strategy
+                          </button>
+                        </form>
+
+                        {aiLoading ? (
+                          <div role="status" aria-label="Generating pricing strategy" className="space-y-2 rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4">
+                            <span className="sr-only">Generating pricing strategy</span>
+                            <div className="h-3 w-2/5 animate-pulse rounded bg-[#E4E4E7]" />
+                            <div className="h-2.5 w-full animate-pulse rounded bg-[#E4E4E7]" />
+                            <div className="h-2.5 w-4/5 animate-pulse rounded bg-[#E4E4E7]" />
+                          </div>
+                        ) : aiExplanation ? (
+                          <div aria-live="polite" className="space-y-2 rounded-xl border border-[#E4E4E7] bg-[#F4F4F5] p-4 text-xs leading-relaxed text-[#27272A]">
+                            {renderAssistantResponse(aiExplanation)}
                           </div>
                         ) : (
-                          <p className="text-xs text-white">
-                            Click <b>Get Strategy</b> to run an AI analysis on your current What-If simulation parameters.
+                          <p className="text-xs text-[#52525B]">
+                            Submit a question or select <b>Get Strategy</b> to analyze the current What-If simulation.
                           </p>
                         )}
+
                       </div>
 
-                      <div className="border-t border-slate-600 pt-4 space-y-3 text-xs leading-relaxed text-white">
-                        <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
-                          <HelpCircle className="w-3.5 h-3.5 text-slate-300" />
+                      <div className="border-t border-[#E4E4E7] pt-4 space-y-3 text-xs leading-relaxed text-[#52525B]">
+                        <h4 className="text-xs font-semibold text-[#18181B] flex items-center gap-1.5">
+                          <HelpCircle className="w-3.5 h-3.5 text-[#71717A]" />
                           How to Read this Attribution
                         </h4>
-                        <p className="text-[11px] text-white">
+                        <p className="text-[11px] text-[#52525B]">
                           Each bar represents the <b>Marginal Unit Contribution</b> of that specific parameter compared to its baseline or reference state.
                         </p>
-                        <ul className="list-disc pl-4 space-y-1 text-[11px] text-white">
+                        <ul className="list-disc pl-4 space-y-1 text-[11px] text-[#52525B]">
                           <li>
-                            <span className="text-emerald-400 font-semibold">Positive values</span> drive demand higher than baseline.
+                            <span className="text-[#059669] font-semibold">Positive values</span> drive demand higher than baseline.
                           </li>
                           <li>
-                            <span className="text-amber-400 font-semibold">Negative values</span> drag volume lower.
+                            <span className="text-[#DC2626] font-semibold">Negative values</span> drag volume lower.
                           </li>
                         </ul>
                       </div>

@@ -69,3 +69,47 @@ def test_rate_limited_groq_models_fall_back_to_local_analytical_insight(monkeypa
     assert post.call_count == 2
     assert "**Causal drivers**" in insight
     assert "**Operational recommendation**" in insight
+
+
+def test_custom_question_is_grounded_in_simulation_context_for_groq(monkeypatch):
+    monkeypatch.setattr(explainability, "GROQ_API_KEY", "test-key")
+    response = Mock()
+    response.raise_for_status.return_value = None
+    response.json.return_value = {"choices": [{"message": {"content": "Question answered with the supplied forecast."}}]}
+    post = Mock(return_value=response)
+    monkeypatch.setattr(explainability.requests, "post", post)
+
+    explainability.explain_pricing(
+        **INSIGHT_INPUTS,
+        user_question="What if inventory drops to 80 units?",
+        simulation_context={
+            "sku_metrics": {"current_price": 18.0},
+            "ols_coefficients": {"beta_1": -1.2, "beta_2": 0.4},
+            "guardrail_status": {"guardrail_warning": "Margin floor applies"},
+            "xai_contributions": {"My Price Impact": 2.5},
+        },
+    )
+
+    messages = post.call_args.kwargs["json"]["messages"]
+    system_prompt = messages[0]["content"]
+    prompt = messages[1]["content"]
+    assert "What if inventory drops to 80 units?" in prompt
+    assert '"beta_1": -1.2' in prompt
+    assert '"beta_2": 0.4' in prompt
+    assert '"My Price Impact": 2.5' in prompt
+    assert "D_new = D_current * exp(beta_price" in prompt
+    assert "Do not say no forecast exists merely because the hypothetical is not already simulated" in prompt
+    assert "directional unit-demand impact instead of saying no forecast exists" in system_prompt
+    assert "20% unsold-stock holding penalty" in system_prompt
+
+
+def test_deterministic_fallback_acknowledges_custom_question(monkeypatch):
+    monkeypatch.setattr(explainability, "GROQ_API_KEY", "")
+
+    insight = explainability.explain_pricing(
+        **INSIGHT_INPUTS,
+        user_question="What if inventory drops to 80 units?",
+    )
+
+    assert "What if inventory drops to 80 units?" in insight
+    assert "no alternative settings were simulated" in insight

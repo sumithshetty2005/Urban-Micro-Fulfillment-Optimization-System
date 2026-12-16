@@ -314,9 +314,9 @@ export default function RoutingModule({ onDriversChange, onOrdersChange, current
   };
 
   const mapPanel = (
-    <div className={`glass-panel relative flex flex-col dark-map-container ${
+    <div className={`glass-panel routing-map-frame relative flex flex-col dark-map-container ${
       mapExpanded
-        ? 'h-full min-h-0 flex-1 overflow-hidden rounded-none border-0 bg-transparent p-0 shadow-none'
+        ? 'routing-map-expanded h-full min-h-0 flex-1 overflow-hidden rounded-none border-0 bg-transparent p-0 shadow-none'
         : 'flex-grow justify-between overflow-hidden rounded-2xl p-4'
     }`}>
       {/* Map Header Overlay */}
@@ -535,7 +535,7 @@ export default function RoutingModule({ onDriversChange, onOrdersChange, current
   );
 
   return (
-    <div className="space-y-6 animate-fadeIn">
+    <div className="routing-workspace space-y-6 animate-fadeIn">
       {mapExpanded && createPortal(
         <>
           <button
@@ -562,14 +562,17 @@ export default function RoutingModule({ onDriversChange, onOrdersChange, current
         </div>
       )}
       {/* Top dashboard header bar */}
-      <div className="flex items-center justify-between p-4 bg-[#F8FAFC] rounded-2xl border border-[#E2E8F0] shadow-sm">
+      <div className="hero-summary flex items-center justify-between p-5 sm:p-6">
         <div>
-          <h2 className="text-xl font-bold tracking-tight text-[#0F172A] flex items-center gap-2">
-            <Truck className="text-[#4F46E5] w-5 h-5" />
-            AI-Assisted Optimization Console
+          <span className="inline-flex rounded-full border border-white/80 bg-white/70 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#52525B]">
+            Active Fleet Plan
+          </span>
+          <h2 className="mt-3 flex items-center gap-2 text-xl font-semibold tracking-tight text-[#18181B]">
+            <Truck className="h-5 w-5 text-[#3B82F6]" />
+            Navi Mumbai distribution
           </h2>
-          <p className="text-[#475569] text-xs font-medium mt-0.5">
-            Dynamic CVRP solver with priority routing, fleet configuration, and workload balancing.
+          <p className="mt-1 text-xs text-[#71717A]">
+            Road-aware CVRP plan · {Object.keys(routes).length} drivers · {metrics.num_orders || ordersCount} orders
           </p>
         </div>
       </div>
@@ -748,7 +751,7 @@ export default function RoutingModule({ onDriversChange, onOrdersChange, current
             {/* Run Optimization Button */}
             {canSolveRoutes && <button
               onClick={fetchRouting}
-              className="w-full flex items-center justify-center gap-2 bg-[#4F46E5] hover:bg-indigo-500 text-white font-bold text-xs py-2.5 rounded-lg border border-indigo-400/30 transition shadow-lg shadow-indigo-600/15 active:scale-[0.98]"
+              className="primary-action w-full flex items-center justify-center gap-2 text-xs py-2.5 active:scale-[0.98]"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Run Optimization
@@ -765,8 +768,8 @@ export default function RoutingModule({ onDriversChange, onOrdersChange, current
                 <Navigation className="w-4 h-4" />
               </div>
               <div>
-                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Distance</p>
-                <p className="text-base font-extrabold font-mono tracking-tight text-slate-100 mt-0.5">{metrics.total_distance_km.toFixed(1)} km</p>
+                <p className="metric-label">Total Distance</p>
+                <p className="metric-value text-base font-semibold font-mono tracking-tight text-[#18181B] mt-0.5">{metrics.total_distance_km.toFixed(1)} km</p>
               </div>
             </div>
             <div className="glass-panel p-4 rounded-xl flex items-center gap-3">
@@ -774,8 +777,8 @@ export default function RoutingModule({ onDriversChange, onOrdersChange, current
                 <Package className="w-4 h-4" />
               </div>
               <div>
-                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Payload Weight</p>
-                <p className="text-base font-extrabold font-mono tracking-tight text-slate-100 mt-0.5">{metrics.total_weight_kg.toFixed(2)} kg</p>
+                <p className="metric-label">Payload Weight</p>
+                <p className="metric-value text-base font-semibold font-mono tracking-tight text-[#18181B] mt-0.5">{metrics.total_weight_kg.toFixed(2)} kg</p>
               </div>
             </div>
             <div className="glass-panel p-4 rounded-xl flex items-center gap-3">
@@ -783,8 +786,8 @@ export default function RoutingModule({ onDriversChange, onOrdersChange, current
                 <MapPin className="w-4 h-4" />
               </div>
               <div>
-                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Depot Hub Location</p>
-                <p className="text-xs font-extrabold text-slate-100 mt-0.5 truncate max-w-[150px]">{metrics.depot.name}</p>
+                <p className="metric-label">Depot Hub Location</p>
+                <p className="text-xs font-semibold text-[#18181B] mt-0.5 truncate max-w-[150px]">{metrics.depot.name}</p>
               </div>
             </div>
           </div>

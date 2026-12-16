@@ -56,8 +56,8 @@ export default function LoginScreen({ onAuthenticated }) {
   };
 
   return (
-    <main className="auth-landing grid min-h-screen grid-cols-1 bg-[#0B1120] lg:h-screen lg:grid-cols-2 lg:overflow-hidden">
-      <section className="showcase-panel relative flex min-h-[560px] flex-col overflow-hidden bg-gradient-to-br from-[#0F172A] via-[#1E293B] to-[#1D4ED8] p-6 text-white sm:p-8 lg:h-full lg:min-h-0 lg:p-8 xl:p-10" aria-label="Urban MFC operations workspace">
+    <main className="auth-landing grid min-h-screen grid-cols-1 bg-[#FBF6F5] lg:h-screen lg:grid-cols-2 lg:overflow-hidden">
+      <section className="showcase-panel relative flex min-h-[560px] flex-col overflow-hidden bg-[#FBF6F5] p-6 text-[#18181B] sm:p-8 lg:h-full lg:min-h-0 lg:p-8 xl:p-10" aria-label="Urban MFC operations workspace">
         <div className="showcase-brand">
           <div className="showcase-brand-mark"><ShieldCheck aria-hidden="true" /></div>
           <div>

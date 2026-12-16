@@ -572,3 +572,127 @@
     min-height: 100vh;
   }
 }
+
+.showcase-panel::before {
+  background:
+    radial-gradient(ellipse at 82% 4%, rgba(59, 130, 246, .08), transparent 34%),
+    linear-gradient(135deg, transparent 0 62%, rgba(239, 230, 228, .42) 62.1% 100%);
+}
+
+.showcase-panel::after {
+  background: linear-gradient(transparent, rgba(161, 161, 170, .3), transparent);
+}
+
+.showcase-brand-mark {
+  border-color: #27272a;
+  background: #18181b;
+  color: #fff;
+}
+
+.showcase-brand-name,
+.showcase-copy h1 {
+  color: #18181b;
+}
+
+.showcase-brand-caption,
+.showcase-copy > p:last-child {
+  color: #71717a;
+}
+
+.showcase-eyebrow {
+  color: #3b82f6;
+}
+
+.showcase-preview {
+  border-color: #ebebeb;
+  background: #fff;
+  box-shadow: 0 8px 26px rgba(24, 24, 27, .08);
+}
+
+.showcase-preview figcaption {
+  color: #52525b;
+}
+
+.auth-brand-mark {
+  background: #18181b;
+  color: #fff;
+}
+
+.auth-brand-name,
+.auth-heading h1 {
+  color: #18181b;
+}
+
+.auth-brand-caption,
+.auth-card-footer {
+  color: #a1a1aa;
+}
+
+.auth-card {
+  border: 1px solid #f1eceb;
+  box-shadow: 0 12px 36px rgba(24, 24, 27, .06);
+}
+
+.auth-mode-toggle {
+  border-color: #efe6e4;
+  background: #fbf6f5;
+}
+
+.auth-mode-toggle button {
+  color: #71717a;
+}
+
+.auth-mode-toggle button.is-active {
+  color: #18181b;
+}
+
+.auth-heading p,
+.auth-field,
+.demo-access > p {
+  color: #71717a;
+}
+
+.auth-field input,
+.auth-role-select,
+.auth-password-wrap {
+  border-color: #e4e4e7;
+  background: #fff;
+  color: #18181b;
+}
+
+.auth-field input::placeholder {
+  color: #a1a1aa;
+}
+
+.auth-password-wrap > svg {
+  color: #71717a;
+}
+
+.auth-submit {
+  background: #18181b;
+  box-shadow: 0 3px 8px rgba(24, 24, 27, .12);
+}
+
+.auth-submit:hover:not(:disabled) {
+  background: #27272a;
+  box-shadow: 0 5px 12px rgba(24, 24, 27, .16);
+}
+
+.demo-access {
+  border-top-color: #efe6e4;
+}
+
+.demo-role-list button {
+  border-color: #e4e4e7;
+  color: #52525b;
+}
+
+.demo-role-list button svg {
+  color: #3b82f6;
+}
+
+.demo-role-list button:hover:not(:disabled) {
+  border-color: #bfdbfe;
+  background: #ebf3fe;
+  color: #2563eb;
+}

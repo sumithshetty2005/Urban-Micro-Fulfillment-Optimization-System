@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import PricingEngine from './components/PricingEngine';
 import RoutingModule from './components/RoutingModule';
 import LoginScreen from './components/LoginScreen';
@@ -9,133 +9,10 @@ import {
   Database, 
   Cpu, 
   Activity, 
-  Boxes,
-  Truck,
   Menu,
-  ChevronLeft
+  ChevronLeft,
+  LogOut
 } from 'lucide-react';
-
-// Ambient connection network canvas (WebGL/Canvas Effect)
-function NetworkCanvas() {
-  const canvasRef = useRef(null);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    let animationFrameId;
-
-    let width = canvas.width = window.innerWidth;
-    let height = canvas.height = window.innerHeight;
-
-    const handleResize = () => {
-      if (!canvas) return;
-      width = canvas.width = window.innerWidth;
-      height = canvas.height = window.innerHeight;
-    };
-    window.addEventListener('resize', handleResize);
-
-    // Node configuration
-    const nodeCount = Math.min(60, Math.floor((width * height) / 25000));
-    const nodes = [];
-
-    for (let i = 0; i < nodeCount; i++) {
-      nodes.push({
-        x: Math.random() * width,
-        y: Math.random() * height,
-        vx: (Math.random() - 0.5) * 0.3,
-        vy: (Math.random() - 0.5) * 0.3,
-        radius: Math.random() * 1.5 + 1,
-      });
-    }
-
-    let mouse = { x: -1000, y: -1000 };
-    const handleMouseMove = (e) => {
-      mouse.x = e.clientX;
-      mouse.y = e.clientY;
-    };
-    const handleMouseLeave = () => {
-      mouse.x = -1000;
-      mouse.y = -1000;
-    };
-
-    window.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseleave', handleMouseLeave);
-
-    const draw = () => {
-      ctx.clearRect(0, 0, width, height);
-
-      // Draw connection lines
-      ctx.strokeStyle = 'rgba(192, 192, 192, 0.2)';
-      ctx.lineWidth = 0.8;
-
-      for (let i = 0; i < nodes.length; i++) {
-        const n1 = nodes[i];
-        
-        for (let j = i + 1; j < nodes.length; j++) {
-          const n2 = nodes[j];
-          const dx = n1.x - n2.x;
-          const dy = n1.y - n2.y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-
-          if (dist < 120) {
-            ctx.beginPath();
-            ctx.moveTo(n1.x, n1.y);
-            ctx.lineTo(n2.x, n2.y);
-            ctx.stroke();
-          }
-        }
-
-        // Connect nodes to cursor
-        if (mouse.x > -1000) {
-          const dx = n1.x - mouse.x;
-          const dy = n1.y - mouse.y;
-          const dist = Math.sqrt(dx * dx + dy * dy);
-          if (dist < 180) {
-            ctx.strokeStyle = `rgba(17, 24, 37, ${0.15 * (1 - dist / 180)})`;
-            ctx.beginPath();
-            ctx.moveTo(n1.x, n1.y);
-            ctx.lineTo(mouse.x, mouse.y);
-            ctx.stroke();
-            ctx.strokeStyle = 'rgba(192, 192, 192, 0.2)';
-          }
-        }
-
-        // Draw individual nodes
-        ctx.fillStyle = 'rgba(17, 24, 37, 0.12)';
-        ctx.beginPath();
-        ctx.arc(n1.x, n1.y, n1.radius, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Drift positions
-        n1.x += n1.vx;
-        n1.y += n1.vy;
-
-        // Boundary bounce
-        if (n1.x < 0 || n1.x > width) n1.vx *= -1;
-        if (n1.y < 0 || n1.y > height) n1.vy *= -1;
-      }
-
-      animationFrameId = requestAnimationFrame(draw);
-    };
-
-    draw();
-
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      window.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseleave', handleMouseLeave);
-      cancelAnimationFrame(animationFrameId);
-    };
-  }, []);
-
-  return (
-    <canvas 
-      ref={canvasRef} 
-      className="fixed inset-0 w-full h-full pointer-events-none z-0 bg-white"
-    />
-  );
-}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('pricing'); // 'pricing' or 'routing'
@@ -146,6 +23,12 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const canAccessPricing = ['ADMIN', 'PRICING_ANALYST', 'VIEWER'].includes(currentUser?.role);
   const canAccessRouting = ['ADMIN', 'DISPATCHER', 'VIEWER'].includes(currentUser?.role);
+  const roleLabel = {
+    ADMIN: 'Admin',
+    PRICING_ANALYST: 'Pricing Analyst',
+    DISPATCHER: 'Dispatcher',
+    VIEWER: 'Read-Only Viewer',
+  }[currentUser?.role] || currentUser?.role;
   const defaultTab = currentUser?.role === 'DISPATCHER' ? 'routing' : 'pricing';
   const visibleTab = activeTab === 'pricing'
     ? (canAccessPricing ? 'pricing' : defaultTab)
@@ -171,21 +54,14 @@ export default function App() {
   useEffect(() => {
     // 1. Fetch SKUs list
     if (!currentUser) return;
-    const skuPromise = apiFetch('/api/skus')
-      .then(readApiResponse)
-      .then(data => data.skus?.length || 0)
-      .catch(() => 0);
-
-    skuPromise
-      .then((skuCount) => {
-        setGlobalCounts({
-          skus: skuCount,
-        });
-        if (skuCount > 0) {
-          setBackendStatus('connected');
-        } else {
-          setBackendStatus('error');
-        }
+    apiFetch('/api/skus')
+      .then(async response => {
+        if (!response.ok) throw new Error('Workspace status request failed');
+        return readApiResponse(response);
+      })
+      .then(data => {
+        setGlobalCounts(prev => ({ ...prev, skus: data.skus?.length || 0 }));
+        setBackendStatus('connected');
       })
       .catch(() => {
         setBackendStatus('error');
@@ -199,64 +75,64 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-screen bg-white text-[#111827] overflow-hidden font-sans selection:bg-[#F0F0F0] relative">
-      
-      {/* Background Ambient Canvas */}
-      <NetworkCanvas />
-
+    <div className="app-shell flex h-screen overflow-hidden bg-[#FAFAFA] font-sans text-[#18181B]">
       {/* Sidebar Navigation */}
-      <aside className={`transition-all duration-300 ${isSidebarCollapsed ? 'w-0 opacity-0 overflow-hidden' : 'w-72'} bg-[#F0F0F0]/90 border-r border-[#C0C0C0] flex flex-col justify-between backdrop-blur-md z-20`}>
+      <aside className={`app-sidebar transition-all duration-300 ${isSidebarCollapsed ? 'w-0 opacity-0 overflow-hidden' : 'w-64'} flex shrink-0 flex-col justify-between border-r border-[#EFE6E4] bg-[#FBF6F5]`}>
         
         {/* Brand Header */}
         <div>
-          <div className="p-6 border-b border-[#C0C0C0] flex items-center justify-between gap-3">
+          <div className="app-sidebar-header flex items-center justify-between gap-3 px-5 pb-4 pt-5">
             <div className="flex items-center gap-3">
-              <div className="relative">
-                <div className="bg-[#111827] p-2 rounded-[8px] text-white">
-                  <Cpu className="w-5 h-5" />
-                </div>
+              <div className="rounded-lg bg-[#18181B] p-1.5 text-white">
+                <Cpu className="h-5 w-5" />
               </div>
               <div>
-                <h1 className="font-extrabold text-sm tracking-widest text-[#111827] uppercase">
-                  URBAN MFC
+                <h1 className="text-sm font-bold tracking-tight text-[#18181B]">
+                  Urban MFC
                 </h1>
-                <p className="text-[9px] text-[#4B5563] font-mono font-bold tracking-widest uppercase">
-                  Optimizer Node
+                <p className="mt-0.5 text-[10px] font-medium text-[#71717A]">
+                  Optimizer workspace
                 </p>
               </div>
             </div>
             <button 
               onClick={() => setIsSidebarCollapsed(true)} 
-              className="p-1.5 bg-[#F0F0F0] border border-[#C0C0C0] rounded-[8px] hover:bg-[#E5E5E5] transition text-[#111827] flex items-center justify-center cursor-pointer shadow-sm active:scale-95"
+              className="flex items-center justify-center rounded-lg p-2 text-[#71717A] transition hover:bg-white hover:text-[#18181B]"
               title="Collapse Sidebar"
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
           </div>
 
+          <div className="px-5 pb-5">
+            <div className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-[#E8F0FE] px-3 py-1.5 text-[11px] font-medium text-[#2563EB]">
+              <span className="truncate font-mono">{currentUser.tenant_id}</span>
+              <span aria-hidden="true">·</span>
+              <span className="whitespace-nowrap">{roleLabel}</span>
+            </div>
+          </div>
+
           {/* Navigation Links */}
-          <nav className="p-4 space-y-2">
-            <p className="px-3 text-[10px] font-mono font-bold text-[#4B5563] uppercase tracking-wider mb-2">
-              Optimization Modules
+          <nav className="app-sidebar-nav space-y-1 px-3">
+            <p className="mb-2 px-3 text-[10px] font-semibold uppercase tracking-[0.12em] text-[#A1A1AA]">
+              Workspace
             </p>
             
             {canAccessPricing && (
               <button
                 onClick={() => setActiveTab('pricing')}
-                className={`w-full flex items-center justify-between px-3.5 py-3 rounded-[8px] text-xs font-bold uppercase tracking-wider transition ${
+                className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm transition ${
                   visibleTab === 'pricing'
-                    ? 'bg-[#111827] text-white'
-                    : 'text-[#4B5563] hover:text-[#111827] hover:bg-[#E5E5E5]'
+                    ? 'bg-[#EBF3FE] font-semibold text-[#18181B]'
+                    : 'text-[#71717A] hover:bg-white/80 hover:text-[#18181B]'
                 }`}
               >
                 <div className="flex items-center gap-3">
-                  <TrendingUp className={`w-4 h-4 transition ${visibleTab === 'pricing' ? 'text-white' : 'text-[#4B5563]'}`} />
+                  <TrendingUp className={`h-4 w-4 transition ${visibleTab === 'pricing' ? 'text-[#3B82F6]' : 'text-[#71717A]'}`} />
                   <span>Pricing Elasticity</span>
                 </div>
                 {globalCounts.skus > 0 && (
-                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full ${
-                    visibleTab === 'pricing' ? 'bg-white/20 text-white' : 'bg-white text-[#111827] border border-[#C0C0C0]'
-                  }`}>
+                  <span className="rounded-full bg-white px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#52525B]">
                     {globalCounts.skus}
                   </span>
                 )}
@@ -266,20 +142,18 @@ export default function App() {
             {canAccessRouting && (
               <button
                 onClick={() => setActiveTab('routing')}
-                className={`w-full flex items-center justify-between px-3.5 py-3 rounded-[8px] text-xs font-bold uppercase tracking-wider transition ${
+                className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm transition ${
                   visibleTab === 'routing'
-                    ? 'bg-[#111827] text-white'
-                    : 'text-[#4B5563] hover:text-[#111827] hover:bg-[#E5E5E5]'
+                    ? 'bg-[#EBF3FE] font-semibold text-[#18181B]'
+                    : 'text-[#71717A] hover:bg-white/80 hover:text-[#18181B]'
                 }`}
               >
                 <div className="flex items-center gap-3">
-                  <Map className={`w-4 h-4 transition ${visibleTab === 'routing' ? 'text-white' : 'text-[#4B5563]'}`} />
+                  <Map className={`h-4 w-4 transition ${visibleTab === 'routing' ? 'text-[#3B82F6]' : 'text-[#71717A]'}`} />
                   <span>Logistics & Routing</span>
                 </div>
                 {globalCounts.orders > 0 && (
-                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full ${
-                    visibleTab === 'routing' ? 'bg-white/20 text-white' : 'bg-white text-[#111827] border border-[#C0C0C0]'
-                  }`}>
+                  <span className="rounded-full bg-white px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#52525B]">
                     {globalCounts.orders}
                   </span>
                 )}
@@ -289,33 +163,52 @@ export default function App() {
         </div>
 
         {/* Lower Metadata Info */}
-        <div className="p-4 border-t border-[#C0C0C0] space-y-4">
+        <div className="app-sidebar-footer space-y-4 border-t border-[#EFE6E4] p-4">
           
           {/* Health Status Indicator */}
-          <div className="p-3 bg-white rounded-[8px] border border-[#C0C0C0] flex items-center justify-between">
+          <div className="flex items-center justify-between rounded-xl border border-[#EFE6E4] bg-white/80 p-3">
             <div className="flex items-center gap-2">
-              <Database className="w-3.5 h-3.5 text-[#4B5563]" />
-              <span className="text-[10px] font-mono font-bold uppercase text-[#4B5563]">Database Server</span>
+              <Database className="h-3.5 w-3.5 text-[#71717A]" />
+              <span className="text-[11px] font-medium text-[#71717A]">Workspace API</span>
             </div>
             
             <div className="flex items-center gap-1.5">
-              <span className={`w-2 h-2 rounded-full ${
+              <span className={`h-2 w-2 rounded-full ${
                 backendStatus === 'connected' 
                   ? 'bg-emerald-500 animate-pulse' 
                   : backendStatus === 'connecting'
                   ? 'bg-amber-500'
                   : 'bg-rose-500'
               }`} />
-              <span className="text-[9px] font-mono uppercase font-bold text-[#111827]">
-                {backendStatus === 'connected' ? 'ONLINE' : backendStatus === 'connecting' ? 'SYNCING' : 'OFFLINE'}
+              <span className="text-[9px] font-semibold uppercase tracking-wide text-[#52525B]">
+                {backendStatus === 'connected' ? 'Online' : backendStatus === 'connecting' ? 'Syncing' : 'Offline'}
               </span>
             </div>
           </div>
 
-          <div className="flex justify-between text-[9px] text-[#4B5563] font-mono font-bold uppercase px-2">
+          <div className="flex items-center gap-3 px-2">
+            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[#8B5CF6] text-xs font-semibold text-white">
+              {currentUser.email?.charAt(0).toUpperCase() || 'U'}
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold text-[#18181B]">{currentUser.email}</p>
+              <p className="mt-0.5 truncate text-[10px] text-[#71717A]">{roleLabel}</p>
+            </div>
+            <button
+              type="button"
+              aria-label="Sign out"
+              title="Sign out"
+              onClick={() => { clearTokens(); setCurrentUser(null); }}
+              className="rounded-lg p-2 text-[#71717A] transition hover:bg-white hover:text-[#18181B]"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="flex justify-between px-2 text-[9px] font-medium uppercase text-[#A1A1AA]">
             <span className="flex items-center gap-1">
-              <Activity className="w-3 h-3 text-[#111827]" />
-              Urban Preview
+              <Activity className="h-3 w-3 text-[#3B82F6]" />
+              Operations
             </span>
             <span>v2.0</span>
           </div>
@@ -324,73 +217,54 @@ export default function App() {
       </aside>
 
       {/* Main Workspace Frame */}
-      <main className="flex-1 flex flex-col overflow-hidden relative z-10">
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         
         {/* Global Dashboard Header */}
-        <header className="h-20 bg-white/80 border-b border-[#C0C0C0] flex items-center justify-between px-8 z-10 backdrop-blur-md">
+        <header className="app-header z-10 border-b border-[#EBEBEB] bg-white px-6 py-4 lg:px-8">
+          <div className="flex min-h-10 items-center justify-between gap-4">
           <div className="flex items-center gap-4">
             {isSidebarCollapsed && (
               <button 
                 onClick={() => setIsSidebarCollapsed(false)} 
-                className="p-2 bg-[#F0F0F0] border border-[#C0C0C0] rounded-[8px] hover:bg-[#E5E5E5] transition text-[#111827] flex items-center justify-center cursor-pointer shadow-sm active:scale-95 animate-pulse"
+                className="flex items-center justify-center rounded-lg border border-[#E4E4E7] bg-white p-2 text-[#71717A] transition hover:text-[#18181B]"
                 title="Expand Sidebar"
               >
                 <Menu className="w-4 h-4" />
               </button>
             )}
             <div>
-              <div className="flex items-center gap-2 text-[10px] font-mono font-bold uppercase tracking-wider text-[#4B5563]">
-                <span>Optimisation Console</span>
+              <div className="flex items-center gap-2 text-[11px] font-medium text-[#A1A1AA]">
+                <span>Pages</span>
                 <span>/</span>
-                <span className="text-[#111827]">{visibleTab === 'pricing' ? ' econometric OLS model' : 'CVRP solver'}</span>
+                <span className="text-[#71717A]">{visibleTab === 'pricing' ? 'Econometric Model' : 'CVRP Solver'}</span>
               </div>
-              <h2 className="text-md font-bold text-[#111827] mt-0.5 uppercase tracking-wide">
-                {visibleTab === 'pricing' ? 'Revenue Optimizer Panel' : 'Route Allocation Panel'}
+              <h2 className="mt-1 text-xl font-semibold tracking-tight text-[#18181B]">
+                {visibleTab === 'pricing' ? 'Revenue Optimizer' : 'Route Allocation'}
               </h2>
             </div>
           </div>
 
-          {/* Quick Metrics Badge Counters */}
-          <div className="flex items-center gap-4">
-            {globalCounts.skus > 0 && (
-              <div className="hidden sm:flex items-center gap-2.5 px-3 py-1.5 bg-[#F0F0F0] border border-[#C0C0C0] rounded-[8px]">
-                <Boxes className="w-3.5 h-3.5 text-[#111827]" />
-                <span className="text-[10px] font-mono text-[#111827] font-bold uppercase">
-                  {globalCounts.skus} active SKUs
-                </span>
-              </div>
-            )}
-            
-            {globalCounts.drivers > 0 && (
-              <div className="hidden sm:flex items-center gap-2.5 px-3 py-1.5 bg-[#F0F0F0] border border-[#C0C0C0] rounded-[8px]">
-                <Truck className="w-3.5 h-3.5 text-[#111827]" />
-                <span className="text-[10px] font-mono text-[#111827] font-bold uppercase">
-                  {globalCounts.drivers} drivers active
-                </span>
-              </div>
-            )}
-
-            <div className="flex max-w-[42vw] flex-col items-end gap-1 text-[9px] font-mono uppercase sm:text-[10px]">
-              <span className="max-w-full truncate rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-bold text-indigo-800">
-                {currentUser.role} · {currentUser.tenant_id}
-              </span>
-              <span className="hidden max-w-full truncate text-[#4B5563] sm:block">{currentUser.email}</span>
+          <div className="flex items-center gap-3">
+            <div className={`flex items-center gap-2 rounded-full border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium ${backendStatus === 'connected' ? 'text-[#3F3F46]' : 'text-[#71717A]'}`}>
+              <span className={`h-2 w-2 rounded-full ${backendStatus === 'connected' ? 'bg-emerald-500 shadow-[0_0_0_3px_rgba(16,185,129,0.12)]' : backendStatus === 'connecting' ? 'bg-amber-400' : 'bg-rose-500'}`} />
+              {backendStatus === 'connected' ? 'Operational' : backendStatus === 'connecting' ? 'Connecting' : 'Offline'}
             </div>
-            <button onClick={() => { clearTokens(); setCurrentUser(null); }} className="rounded border border-[#C0C0C0] px-3 py-2 text-xs font-bold">Sign out</button>
+          </div>
+          </div>
+          <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-[#E4E4E7] bg-[#F4F4F5] px-4 py-2 text-xs text-[#3F3F46]">
+            <span className="font-semibold">{globalCounts.skus} active SKUs</span>
+            <span aria-hidden="true" className="text-[#A1A1AA]">·</span>
+            <span>{backendStatus === 'connected' ? 'Workspace data connected' : 'Workspace connection status is being checked'}</span>
+            <span aria-hidden="true" className="text-[#A1A1AA]">·</span>
+            <span>Optimization jobs run asynchronously</span>
           </div>
         </header>
 
         {/* Scrollable Viewport Frame */}
-        <div className="flex-1 overflow-y-auto p-8 relative bg-transparent">
-          {/* Subtle Grid Dots Layer */}
-          <div className="absolute inset-0 bg-[linear-gradient(to_right,#E5E5E5_1px,transparent_1px),linear-gradient(to_bottom,#E5E5E5_1px,transparent_1px)] bg-[size:40px_40px] opacity-[0.2] pointer-events-none" />
-
-          {/* Glowing Multi-colored Neon Gradient Blobs */}
-          <div className="absolute top-1/4 left-1/3 w-[30rem] h-[30rem] bg-purple-300/20 rounded-full blur-[120px] pointer-events-none -translate-x-1/2 -translate-y-1/2 animate-pulse" style={{ animationDuration: '8s' }} />
-          <div className="absolute bottom-1/4 right-1/3 w-[30rem] h-[30rem] bg-teal-200/20 rounded-full blur-[120px] pointer-events-none translate-x-1/2 translate-y-1/2 animate-pulse" style={{ animationDuration: '12s', animationDelay: '2s' }} />
+        <div className="app-content flex-1 overflow-y-auto p-5 sm:p-6 lg:p-8">
 
           {/* Render Active Module */}
-          <div className="relative z-10 max-w-7xl mx-auto h-full">
+          <div className="mx-auto max-w-7xl">
             {visibleTab === 'pricing' && canAccessPricing ? (
               <PricingEngine currentUser={currentUser} />
             ) : visibleTab === 'routing' && canAccessRouting ? (
