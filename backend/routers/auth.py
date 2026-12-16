@@ -28,9 +28,7 @@ class RegistrationRequest(BaseModel):
 
 @router.post("/login")
 @limiter.limit("5/minute")
-async def login(
-    request: Request, response: Response, form: OAuth2PasswordRequestForm = Depends()
-):
+async def login(request: Request, response: Response, form: OAuth2PasswordRequestForm = Depends()):
     async with SessionLocal() as session:
         user = await session.scalar(select(User).where(User.email == form.username.lower()))
     if (
@@ -85,9 +83,7 @@ async def register(request: Request, response: Response, body: RegistrationReque
             await session.commit()
         except IntegrityError:
             await session.rollback()
-            raise HTTPException(
-                status_code=409, detail="An account with this email already exists"
-            )
+            raise HTTPException(status_code=409, detail="An account with this email already exists")
         await session.refresh(user)
 
     return {

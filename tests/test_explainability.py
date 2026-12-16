@@ -75,7 +75,9 @@ def test_custom_question_is_grounded_in_simulation_context_for_groq(monkeypatch)
     monkeypatch.setattr(explainability, "GROQ_API_KEY", "test-key")
     response = Mock()
     response.raise_for_status.return_value = None
-    response.json.return_value = {"choices": [{"message": {"content": "Question answered with the supplied forecast."}}]}
+    response.json.return_value = {
+        "choices": [{"message": {"content": "Question answered with the supplied forecast."}}]
+    }
     post = Mock(return_value=response)
     monkeypatch.setattr(explainability.requests, "post", post)
 
@@ -98,7 +100,10 @@ def test_custom_question_is_grounded_in_simulation_context_for_groq(monkeypatch)
     assert '"beta_2": 0.4' in prompt
     assert '"My Price Impact": 2.5' in prompt
     assert "D_new = D_current * exp(beta_price" in prompt
-    assert "Do not say no forecast exists merely because the hypothetical is not already simulated" in prompt
+    assert (
+        "Do not say no forecast exists merely because the hypothetical is not already simulated"
+        in prompt
+    )
     assert "directional unit-demand impact instead of saying no forecast exists" in system_prompt
     assert "20% unsold-stock holding penalty" in system_prompt
 
